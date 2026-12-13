@@ -8,7 +8,7 @@ import {
   normalizeNseSymbol,
 } from "./common.ts";
 import { DuckDBClient, sqlLiteral } from "./db.ts";
-import { httpRequest } from "./http.ts";
+import { fetchYahooChartJson } from "./http.ts";
 
 export interface OhlcvRow {
   date: string;
@@ -32,18 +32,7 @@ export async function fetchYahooDailyCandles(
   timeoutMs = 10_000
 ): Promise<OhlcvRow[]> {
   const norm = normalizeNseSymbol(symbol);
-  const url =
-    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm)}` +
-    `?range=${encodeURIComponent(rangeStr)}&interval=1d`;
-
-  const resp = await httpRequest(url, {
-    headers: { "User-Agent": "Mozilla/5.0 agy-swing/1.0" },
-    timeoutMs,
-  });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} for ${norm}`);
-  }
-  const payload = JSON.parse(resp.text) as {
+  const payload = await fetchYahooChartJson<{
     chart?: {
       result?: Array<{
         timestamp?: number[];
@@ -59,7 +48,7 @@ export async function fetchYahooDailyCandles(
       }>;
       error?: unknown;
     };
-  };
+  }>(norm, `range=${encodeURIComponent(rangeStr)}&interval=1d`, timeoutMs);
 
   const results = payload.chart?.result ?? [];
   if (results.length === 0) {
@@ -161,7 +150,7 @@ export async function ingestWatchlist(params?: {
   const errors: Record<string, string> = {};
   const allRows: OhlcvRow[] = [];
 
-  await mapWithConcurrency(symbols, params?.concurrency ?? 8, async (sym) => {
+  await mapWithConcurrency(symbols, params?.concurrency ?? 4, async (sym) => {
     try {
       const candles = await fetchYahooDailyCandles(sym, params?.rangeStr ?? "6mo");
       ingested[sym] = candles.length;
@@ -169,6 +158,7 @@ export async function ingestWatchlist(params?: {
     } catch (err) {
       errors[sym] = String(err);
     }
+    await Bun.sleep(75);
   });
 
   const total = upsertOhlcvRows(db, allRows);

@@ -65,3 +65,49 @@ export function httpRequest(
     req.end();
   });
 }
+
+const YAHOO_HOSTS = [
+  "https://query1.finance.yahoo.com",
+  "https://query2.finance.yahoo.com",
+] as const;
+
+export async function fetchYahooChartJson<T = Record<string, unknown>>(
+  symbol: string,
+  query: string,
+  timeoutMs = 10_000
+): Promise<T> {
+  let lastStatus = 0;
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt < YAHOO_HOSTS.length; attempt++) {
+    const host = YAHOO_HOSTS[attempt];
+    const url = `${host}/v8/finance/chart/${encodeURIComponent(symbol)}?${query}`;
+    try {
+      const resp = await httpRequest(url, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        },
+        timeoutMs,
+      });
+      if (resp.ok) {
+        return JSON.parse(resp.text) as T;
+      }
+      lastStatus = resp.status;
+      if (resp.status === 429) {
+        await Bun.sleep(300 * (attempt + 1));
+        continue;
+      }
+      if (resp.status === 404) {
+        throw new Error(`HTTP 404 for ${symbol}`);
+      }
+    } catch (err) {
+      lastErr = err;
+      if (String(err).includes("HTTP 404")) throw err;
+    }
+  }
+
+  throw new Error(
+    lastStatus ? `HTTP ${lastStatus} for ${symbol}` : `Request failed for ${symbol}: ${String(lastErr)}`
+  );
+}

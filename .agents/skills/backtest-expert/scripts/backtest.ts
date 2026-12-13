@@ -54,9 +54,11 @@ export function runBacktest(params: {
   maxHoldDays?: number;
   minHoldDays?: number;
   minVolRatio?: number;
+  minBreadth20Pct?: number;
 }): BacktestSummary {
   const maxHold = params.maxHoldDays ?? MAX_HOLD_DAYS;
   const minHold = params.minHoldDays ?? MIN_HOLD_DAYS;
+  const minBreadth20Pct = params.minBreadth20Pct ?? 40;
   const bySymbol = loadCandlesBySymbol(params.db);
   const symbols = Array.from(bySymbol.keys()).sort();
   const allDatesSet = new Set<string>();
@@ -132,10 +134,25 @@ export function runBacktest(params: {
     }
     openPositions = remaining;
 
-    if (openPositions.length < MAX_OPEN_POSITIONS) {
+    // Market breadth check (% of evaluated symbols above 20-DMA)
+    let breadthEvaluated = 0;
+    let breadthAbove20 = 0;
+    for (const sym of symbols) {
+      const idx = dateIndex.get(sym)?.get(currentDate);
+      if (idx === undefined || idx < 19) continue;
+      breadthEvaluated += 1;
+      const slice = bySymbol.get(sym)!.slice(idx - 19, idx + 1);
+      const dma20 = slice.reduce((acc, c) => acc + Number(c.close), 0) / 20;
+      if (Number(slice[19].close) > dma20) {
+        breadthAbove20 += 1;
+      }
+    }
+    const pctAbove20 = breadthEvaluated > 0 ? (breadthAbove20 / breadthEvaluated) * 100 : 0;
+
+    if (pctAbove20 >= minBreadth20Pct && openPositions.length < MAX_OPEN_POSITIONS) {
       const openSyms = new Set(openPositions.map((p) => p.symbol));
+      const dailyCandidates = [];
       for (const sym of symbols) {
-        if (openPositions.length >= MAX_OPEN_POSITIONS) break;
         if (openSyms.has(sym)) continue;
         const idx = dateIndex.get(sym)?.get(currentDate);
         if (idx === undefined || idx < 50) continue;
@@ -148,13 +165,17 @@ export function runBacktest(params: {
           availableCashInr: Math.min(TARGET_ALLOCATION_INR, cash),
           minVolRatio: params.minVolRatio,
         });
-        if (!candidate) continue;
+        if (candidate) dailyCandidates.push(candidate);
+      }
 
+      dailyCandidates.sort((a, b) => b.score - a.score);
+      for (const candidate of dailyCandidates) {
+        if (openPositions.length >= MAX_OPEN_POSITIONS) break;
         const cost = candidate.qty * candidate.close;
         if (cost > cash) continue;
         cash -= cost;
         openPositions.push({
-          symbol: sym,
+          symbol: candidate.symbol,
           entry_date: currentDate,
           entry_price: candidate.close,
           stop_loss: candidate.suggested_stop_loss,
@@ -163,7 +184,6 @@ export function runBacktest(params: {
           risk_inr: candidate.max_risk_inr,
           days_held: 0,
         });
-        openSyms.add(sym);
       }
     }
 
@@ -210,6 +230,7 @@ if (import.meta.main) {
       "max-hold": { type: "string", default: String(MAX_HOLD_DAYS) },
       "min-hold": { type: "string", default: String(MIN_HOLD_DAYS) },
       "min-vol-ratio": { type: "string", default: "1.25" },
+      "min-breadth": { type: "string", default: "40" },
     },
   });
 
@@ -220,6 +241,7 @@ if (import.meta.main) {
         maxHoldDays: Number(values["max-hold"]),
         minHoldDays: Number(values["min-hold"]),
         minVolRatio: Number(values["min-vol-ratio"]),
+        minBreadth20Pct: Number(values["min-breadth"]),
       }),
       null,
       2

@@ -11,7 +11,7 @@ import {
 } from "./common.ts";
 import { DuckDBClient } from "./db.ts";
 import { evaluateHoldGuard, fetchOpenTrades, type HoldGuardDecision } from "./hold_guard.ts";
-import { httpRequest } from "./http.ts";
+import { fetchYahooChartJson, httpRequest } from "./http.ts";
 import { loadAlerts, saveAlerts, type AlertRule } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
 
@@ -67,20 +67,18 @@ export async function fetchLtpMap(params: {
   }
 
   const prices: Record<string, number> = {};
-  await mapWithConcurrency(params.symbols, params.concurrency ?? 8, async (sym) => {
+  await mapWithConcurrency(params.symbols, params.concurrency ?? 4, async (sym) => {
     const norm = normalizeNseSymbol(sym);
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm)}?range=1d&interval=5m`;
-    const resp = await httpRequest(url, {
-      headers: { "User-Agent": "Mozilla/5.0 agy-swing/1.0" },
-      timeoutMs: params.timeoutMs ?? 8000,
-    });
-    if (!resp.ok) return;
-    const payload = JSON.parse(resp.text) as {
-      chart?: { result?: Array<{ meta?: { regularMarketPrice?: number } }> };
-    };
-    const ltp = payload.chart?.result?.[0]?.meta?.regularMarketPrice;
-    if (typeof ltp === "number") {
-      prices[norm] = ltp;
+    try {
+      const payload = await fetchYahooChartJson<{
+        chart?: { result?: Array<{ meta?: { regularMarketPrice?: number } }> };
+      }>(norm, "range=1d&interval=5m", params.timeoutMs ?? 8000);
+      const ltp = payload.chart?.result?.[0]?.meta?.regularMarketPrice;
+      if (typeof ltp === "number") {
+        prices[norm] = ltp;
+      }
+    } catch {
+      // Skip individual symbol quote error so other alerts still evaluate
     }
   });
   return prices;
