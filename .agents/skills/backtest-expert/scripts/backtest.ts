@@ -1,0 +1,228 @@
+import { parseArgs } from "node:util";
+import {
+  DEFAULT_DB_PATH,
+  MAX_HOLD_DAYS,
+  MAX_OPEN_POSITIONS,
+  MIN_HOLD_DAYS,
+  TARGET_ALLOCATION_INR,
+  TOTAL_CAPITAL_INR,
+} from "../../../../scripts/common.ts";
+import { DuckDBClient, loadCandlesBySymbol } from "../../../../scripts/db.ts";
+import { evaluateSymbolCandles } from "../../../../scripts/eod_scan.ts";
+
+interface OpenPosition {
+  symbol: string;
+  entry_date: string;
+  entry_price: number;
+  stop_loss: number;
+  target: number;
+  qty: number;
+  risk_inr: number;
+  days_held: number;
+}
+
+export interface ClosedBacktestTrade {
+  symbol: string;
+  entry_date: string;
+  exit_date: string;
+  qty: number;
+  entry_price: number;
+  exit_price: number;
+  pnl_inr: number;
+  r_multiple: number;
+  days_held: number;
+  exit_reason: "STOP_LOSS" | "TARGET" | "TIME_STOP";
+}
+
+export interface BacktestSummary {
+  starting_capital_inr: number;
+  ending_equity_inr: number;
+  total_pnl_inr: number;
+  total_trades: number;
+  wins: number;
+  win_rate_pct: number;
+  avg_r_multiple: number;
+  max_drawdown_inr: number;
+  open_positions_remaining: number;
+  trades: ClosedBacktestTrade[];
+}
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+export function runBacktest(params: {
+  db: DuckDBClient;
+  maxHoldDays?: number;
+  minHoldDays?: number;
+  minVolRatio?: number;
+}): BacktestSummary {
+  const maxHold = params.maxHoldDays ?? MAX_HOLD_DAYS;
+  const minHold = params.minHoldDays ?? MIN_HOLD_DAYS;
+  const bySymbol = loadCandlesBySymbol(params.db);
+  const symbols = Array.from(bySymbol.keys()).sort();
+  const allDatesSet = new Set<string>();
+  const dateIndex = new Map<string, Map<string, number>>();
+
+  for (const sym of symbols) {
+    const rows = bySymbol.get(sym) ?? [];
+    const idxMap = new Map<string, number>();
+    rows.forEach((row, idx) => {
+      const d = String(row.date);
+      idxMap.set(d, idx);
+      allDatesSet.add(d);
+    });
+    dateIndex.set(sym, idxMap);
+  }
+
+  const allDates = Array.from(allDatesSet).sort();
+  let cash = TOTAL_CAPITAL_INR;
+  let openPositions: OpenPosition[] = [];
+  const closedTrades: ClosedBacktestTrade[] = [];
+  const equityCurve: number[] = [TOTAL_CAPITAL_INR];
+
+  for (const currentDate of allDates) {
+    const remaining: OpenPosition[] = [];
+    for (const pos of openPositions) {
+      const idx = dateIndex.get(pos.symbol)?.get(currentDate);
+      if (idx === undefined) {
+        remaining.push(pos);
+        continue;
+      }
+      const bar = bySymbol.get(pos.symbol)![idx];
+      pos.days_held += 1;
+
+      const low = Number(bar.low);
+      const high = Number(bar.high);
+      const close = Number(bar.close);
+
+      let exitPrice: number | null = null;
+      let exitReason: ClosedBacktestTrade["exit_reason"] | null = null;
+
+      // Hard stop-loss always checked immediately; target exits respect minHoldDays guard
+      if (low <= pos.stop_loss) {
+        exitPrice = pos.stop_loss;
+        exitReason = "STOP_LOSS";
+      } else if (pos.days_held >= minHold && high >= pos.target) {
+        exitPrice = pos.target;
+        exitReason = "TARGET";
+      } else if (pos.days_held >= maxHold) {
+        exitPrice = close;
+        exitReason = "TIME_STOP";
+      }
+
+      if (exitPrice !== null && exitReason !== null) {
+        const proceeds = pos.qty * exitPrice;
+        const pnl = (exitPrice - pos.entry_price) * pos.qty;
+        cash += proceeds;
+        const rMult = pos.risk_inr > 0 ? pnl / pos.risk_inr : 0;
+        closedTrades.push({
+          symbol: pos.symbol,
+          entry_date: pos.entry_date,
+          exit_date: currentDate,
+          qty: pos.qty,
+          entry_price: round2(pos.entry_price),
+          exit_price: round2(exitPrice),
+          pnl_inr: round2(pnl),
+          r_multiple: round2(rMult),
+          days_held: pos.days_held,
+          exit_reason: exitReason,
+        });
+      } else {
+        remaining.push(pos);
+      }
+    }
+    openPositions = remaining;
+
+    if (openPositions.length < MAX_OPEN_POSITIONS) {
+      const openSyms = new Set(openPositions.map((p) => p.symbol));
+      for (const sym of symbols) {
+        if (openPositions.length >= MAX_OPEN_POSITIONS) break;
+        if (openSyms.has(sym)) continue;
+        const idx = dateIndex.get(sym)?.get(currentDate);
+        if (idx === undefined || idx < 50) continue;
+
+        const window = bySymbol.get(sym)!.slice(0, idx + 1);
+        const candidate = evaluateSymbolCandles({
+          symbol: sym,
+          candles: window,
+          openPositionsCount: openPositions.length,
+          availableCashInr: Math.min(TARGET_ALLOCATION_INR, cash),
+          minVolRatio: params.minVolRatio,
+        });
+        if (!candidate) continue;
+
+        const cost = candidate.qty * candidate.close;
+        if (cost > cash) continue;
+        cash -= cost;
+        openPositions.push({
+          symbol: sym,
+          entry_date: currentDate,
+          entry_price: candidate.close,
+          stop_loss: candidate.suggested_stop_loss,
+          target: candidate.suggested_target,
+          qty: candidate.qty,
+          risk_inr: candidate.max_risk_inr,
+          days_held: 0,
+        });
+        openSyms.add(sym);
+      }
+    }
+
+    let mtm = cash;
+    for (const pos of openPositions) {
+      const idx = dateIndex.get(pos.symbol)?.get(currentDate);
+      const mark = idx !== undefined ? Number(bySymbol.get(pos.symbol)![idx].close) : pos.entry_price;
+      mtm += pos.qty * mark;
+    }
+    equityCurve.push(mtm);
+  }
+
+  let peak = equityCurve[0];
+  let maxDd = 0;
+  for (const eq of equityCurve) {
+    peak = Math.max(peak, eq);
+    maxDd = Math.max(maxDd, peak - eq);
+  }
+
+  const wins = closedTrades.filter((t) => t.pnl_inr > 0).length;
+  const totalPnl = closedTrades.reduce((acc, t) => acc + t.pnl_inr, 0);
+  const avgR = closedTrades.length
+    ? closedTrades.reduce((acc, t) => acc + t.r_multiple, 0) / closedTrades.length
+    : 0;
+
+  return {
+    starting_capital_inr: TOTAL_CAPITAL_INR,
+    ending_equity_inr: round2(equityCurve[equityCurve.length - 1]),
+    total_pnl_inr: round2(totalPnl),
+    total_trades: closedTrades.length,
+    wins,
+    win_rate_pct: closedTrades.length ? round2((wins / closedTrades.length) * 100) : 0,
+    avg_r_multiple: round2(avgR),
+    max_drawdown_inr: round2(maxDd),
+    open_positions_remaining: openPositions.length,
+    trades: closedTrades,
+  };
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({
+    options: {
+      db: { type: "string", default: DEFAULT_DB_PATH },
+      "max-hold": { type: "string", default: String(MAX_HOLD_DAYS) },
+      "min-hold": { type: "string", default: String(MIN_HOLD_DAYS) },
+      "min-vol-ratio": { type: "string", default: "1.25" },
+    },
+  });
+
+  console.log(
+    JSON.stringify(
+      runBacktest({
+        db: new DuckDBClient(values.db),
+        maxHoldDays: Number(values["max-hold"]),
+        minHoldDays: Number(values["min-hold"]),
+        minVolRatio: Number(values["min-vol-ratio"]),
+      }),
+      null,
+      2
+    )
+  );
+}

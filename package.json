@@ -1,0 +1,15 @@
+{
+  "name": "agy-swing",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "init-db": "bun run scripts/init_db.ts",
+    "ingest": "bun run scripts/ingest_eod.ts",
+    "scan": "bun run scripts/eod_scan.ts",
+    "eod": "bun run scripts/eod_pipeline.ts",
+    "watch": "bun run scripts/watcher.ts",
+    "check-ip": "bun run scripts/check_ip.ts",
+    "test": "bun test"
+  }
+}
