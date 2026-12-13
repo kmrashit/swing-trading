@@ -8,6 +8,7 @@ import {
   normalizeNseSymbol,
 } from "./common.ts";
 import { DuckDBClient, sqlLiteral } from "./db.ts";
+import { httpRequest } from "./http.ts";
 
 export interface OhlcvRow {
   date: string;
@@ -35,14 +36,14 @@ export async function fetchYahooDailyCandles(
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm)}` +
     `?range=${encodeURIComponent(rangeStr)}&interval=1d`;
 
-  const resp = await fetch(url, {
+  const resp = await httpRequest(url, {
     headers: { "User-Agent": "Mozilla/5.0 agy-swing/1.0" },
-    signal: AbortSignal.timeout(timeoutMs),
+    timeoutMs,
   });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} for ${norm}`);
   }
-  const payload = (await resp.json()) as {
+  const payload = JSON.parse(resp.text) as {
     chart?: {
       result?: Array<{
         timestamp?: number[];

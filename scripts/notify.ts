@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { loadEnvFile } from "./common.ts";
+import { httpRequest } from "./http.ts";
 
 export interface NotifyResult {
   sent: boolean;
@@ -29,7 +30,6 @@ export async function sendTelegramMessage(
     };
   }
 
-  const fetchImpl = options?.fetchFn ?? fetch;
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
   const payload: Record<string, unknown> = {
     chat_id: chatId,
@@ -39,17 +39,30 @@ export async function sendTelegramMessage(
   if (options?.parseMode) {
     payload.parse_mode = options.parseMode;
   }
+  const body = JSON.stringify(payload);
 
-  const resp = await fetchImpl(url, {
+  if (options?.fetchFn) {
+    const resp = await options.fetchFn(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok) {
+      throw new Error(`Telegram sendMessage failed (${resp.status}): ${await resp.text()}`);
+    }
+    return { sent: true, statusCode: resp.status };
+  }
+
+  const resp = await httpRequest(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(10_000),
+    body,
+    timeoutMs: 10_000,
   });
 
   if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`Telegram sendMessage failed (${resp.status}): ${body}`);
+    throw new Error(`Telegram sendMessage failed (${resp.status}): ${resp.text}`);
   }
 
   return { sent: true, statusCode: resp.status };

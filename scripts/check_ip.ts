@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { loadEnvFile } from "./common.ts";
+import { httpRequest } from "./http.ts";
 
 const IP_ENDPOINTS = ["https://api.ipify.org", "https://ipv4.icanhazip.com"] as const;
 
@@ -14,12 +15,12 @@ export async function fetchPublicIpv4(timeoutMs = 5000): Promise<string> {
   let lastErr: unknown = null;
   for (const url of IP_ENDPOINTS) {
     try {
-      const resp = await fetch(url, {
+      const resp = await httpRequest(url, {
         headers: { "User-Agent": "agy-swing/1.0" },
-        signal: AbortSignal.timeout(timeoutMs),
+        timeoutMs,
       });
       if (!resp.ok) continue;
-      const ip = (await resp.text()).trim();
+      const ip = resp.text.trim();
       if (ip) return ip;
     } catch (err) {
       lastErr = err;

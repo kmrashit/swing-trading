@@ -11,6 +11,7 @@ import {
 } from "./common.ts";
 import { DuckDBClient } from "./db.ts";
 import { evaluateHoldGuard, fetchOpenTrades, type HoldGuardDecision } from "./hold_guard.ts";
+import { httpRequest } from "./http.ts";
 import { loadAlerts, saveAlerts, type AlertRule } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
 
@@ -51,12 +52,12 @@ export async function fetchLtpMap(params: {
 
   const feedUrl = (params.priceFeedUrl ?? process.env.PRICE_FEED_URL ?? "").trim();
   if (feedUrl) {
-    const resp = await fetch(feedUrl, {
+    const resp = await httpRequest(feedUrl, {
       headers: { "User-Agent": "agy-swing/1.0" },
-      signal: AbortSignal.timeout(params.timeoutMs ?? 8000),
+      timeoutMs: params.timeoutMs ?? 8000,
     });
     if (!resp.ok) throw new Error(`PRICE_FEED_URL returned HTTP ${resp.status}`);
-    const raw = (await resp.json()) as Record<string, unknown>;
+    const raw = JSON.parse(resp.text) as Record<string, unknown>;
     const mapping = (raw.prices ?? raw) as Record<string, number>;
     const out: Record<string, number> = {};
     for (const [k, v] of Object.entries(mapping)) {
@@ -69,12 +70,12 @@ export async function fetchLtpMap(params: {
   await mapWithConcurrency(params.symbols, params.concurrency ?? 8, async (sym) => {
     const norm = normalizeNseSymbol(sym);
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm)}?range=1d&interval=5m`;
-    const resp = await fetch(url, {
+    const resp = await httpRequest(url, {
       headers: { "User-Agent": "Mozilla/5.0 agy-swing/1.0" },
-      signal: AbortSignal.timeout(params.timeoutMs ?? 8000),
+      timeoutMs: params.timeoutMs ?? 8000,
     });
     if (!resp.ok) return;
-    const payload = (await resp.json()) as {
+    const payload = JSON.parse(resp.text) as {
       chart?: { result?: Array<{ meta?: { regularMarketPrice?: number } }> };
     };
     const ltp = payload.chart?.result?.[0]?.meta?.regularMarketPrice;
