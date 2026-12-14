@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { inflateRawSync } from "node:zlib";
 import {
   DEFAULT_DB_PATH,
   DEFAULT_WATCHLIST_PATH,
@@ -8,7 +9,7 @@ import {
   normalizeNseSymbol,
 } from "./common.ts";
 import { DuckDBClient, sqlLiteral } from "./db.ts";
-import { fetchYahooChartJson } from "./http.ts";
+import { fetchYahooChartJson, httpRequestBuffer } from "./http.ts";
 
 export interface OhlcvRow {
   date: string;
@@ -20,10 +21,285 @@ export interface OhlcvRow {
   volume: number;
 }
 
+export interface BhavcopyCandle extends OhlcvRow {
+  prevClose: number;
+}
+
+export type IngestSource = "auto" | "bhavcopy" | "yahoo";
+
+const NSE_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  Referer: "https://www.nseindia.com/",
+} as const;
+
+const round4 = (n: number): number => Math.round(n * 10000) / 10000;
+
 export function loadWatchlist(watchlistPath: string = DEFAULT_WATCHLIST_PATH): string[] {
   const raw = JSON.parse(readFileSync(watchlistPath, "utf-8"));
   const list: unknown[] = Array.isArray(raw) ? raw : raw.symbols ?? [];
   return list.map((s) => normalizeNseSymbol(String(s)));
+}
+
+export function buildNseBhavcopyUrl(dateStr: string): string {
+  const compact = dateStr.replace(/-/g, "");
+  if (!/^\d{8}$/.test(compact)) {
+    throw new Error(`Invalid YYYY-MM-DD date for Bhavcopy: ${dateStr}`);
+  }
+  return `https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_${compact}_F_0000.csv.zip`;
+}
+
+/**
+ * Returns the most likely trading date in IST for an NSE Bhavcopy fetch:
+ * Mon–Fri at/after 15:30 IST -> today; earlier or Sat/Sun -> previous Mon–Fri date.
+ */
+export function getDefaultBhavcopyDate(now: Date = new Date()): string {
+  const ist = getIstParts(now);
+  const d = new Date(`${ist.date}T00:00:00Z`);
+  const beforeClose = ist.hours < 15 || (ist.hours === 15 && ist.minutes < 30);
+  if (ist.weekday === 0) {
+    d.setUTCDate(d.getUTCDate() - 2);
+  } else if (ist.weekday === 6) {
+    d.setUTCDate(d.getUTCDate() - 1);
+  } else if (beforeClose) {
+    d.setUTCDate(d.getUTCDate() - (ist.weekday === 1 ? 3 : 1));
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Extracts the first CSV entry from an in-memory ZIP archive using the Central Directory.
+ */
+export function extractFirstCsvFromZip(zipBuf: Buffer): string {
+  if (zipBuf.length < 22) {
+    throw new Error("Invalid ZIP archive: buffer too short");
+  }
+
+  let eocdPos = -1;
+  const minSearch = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minSearch; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    throw new Error("Invalid ZIP archive: EOCD signature not found");
+  }
+
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  let cdPos = zipBuf.readUInt32LE(eocdPos + 16);
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (cdPos + 46 > zipBuf.length || zipBuf.readUInt32LE(cdPos) !== 0x02014b50) {
+      throw new Error("Invalid ZIP archive: corrupt central directory header");
+    }
+    const compMethod = zipBuf.readUInt16LE(cdPos + 10);
+    const compSize = zipBuf.readUInt32LE(cdPos + 20);
+    const nameLen = zipBuf.readUInt16LE(cdPos + 28);
+    const extraLen = zipBuf.readUInt16LE(cdPos + 30);
+    const commentLen = zipBuf.readUInt16LE(cdPos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(cdPos + 42);
+    const fileName = zipBuf.subarray(cdPos + 46, cdPos + 46 + nameLen).toString("utf-8");
+
+    if (fileName.toLowerCase().endsWith(".csv") || idx === totalEntries - 1) {
+      if (
+        localHeaderOffset + 30 > zipBuf.length ||
+        zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50
+      ) {
+        throw new Error("Invalid ZIP archive: corrupt local file header");
+      }
+      const localNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+      const localExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      const payload = zipBuf.subarray(dataStart, dataStart + compSize);
+
+      if (compMethod === 0) return payload.toString("utf-8");
+      if (compMethod === 8) return inflateRawSync(payload).toString("utf-8");
+      throw new Error(`Unsupported ZIP compression method: ${compMethod}`);
+    }
+
+    cdPos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  throw new Error("ZIP archive contained no extractable entries");
+}
+
+function splitCsvRow(line: string): string[] {
+  const fields: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      fields.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur);
+  return fields;
+}
+
+export function parseNseBhavcopyCsv(
+  csvText: string,
+  allowedSymbols?: Set<string>
+): BhavcopyCandle[] {
+  const lines = csvText.trim().split(/\r?\n/);
+  if (lines.length < 2) return [];
+
+  const headers = splitCsvRow(lines[0]).map((h) => h.trim());
+  const col = (name: string): number => headers.indexOf(name);
+  const idxDate = col("TradDt");
+  const idxSgmt = col("Sgmt");
+  const idxSym = col("TckrSymb");
+  const idxSrs = col("SctySrs");
+  const idxOpen = col("OpnPric");
+  const idxHigh = col("HghPric");
+  const idxLow = col("LwPric");
+  const idxClose = col("ClsPric");
+  const idxPrev = col("PrvsClsgPric");
+  const idxVol = col("TtlTradgVol");
+
+  if ([idxDate, idxSym, idxSrs, idxOpen, idxHigh, idxLow, idxClose, idxVol].some((i) => i < 0)) {
+    throw new Error("Unexpected NSE UDiFF Bhavcopy CSV schema: required columns missing");
+  }
+
+  const rows: BhavcopyCandle[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const cols = splitCsvRow(line);
+    if (idxSgmt >= 0 && cols[idxSgmt]?.trim() !== "CM") continue;
+    if (cols[idxSrs]?.trim() !== "EQ") continue;
+
+    const rawSym = cols[idxSym]?.trim();
+    if (!rawSym) continue;
+    const symbol = normalizeNseSymbol(rawSym);
+    if (allowedSymbols && !allowedSymbols.has(symbol)) continue;
+
+    const date = cols[idxDate]?.trim();
+    const open = Number(cols[idxOpen]);
+    const high = Number(cols[idxHigh]);
+    const low = Number(cols[idxLow]);
+    const close = Number(cols[idxClose]);
+    const prevClose = idxPrev >= 0 ? Number(cols[idxPrev]) : 0;
+    const volume = Math.trunc(Number(cols[idxVol]));
+
+    if (
+      !date ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close) ||
+      open <= 0 ||
+      close <= 0 ||
+      !Number.isFinite(volume) ||
+      volume < 0
+    ) {
+      continue;
+    }
+
+    rows.push({
+      date,
+      symbol,
+      open: round4(open),
+      high: round4(high),
+      low: round4(low),
+      close: round4(close),
+      prevClose: Number.isFinite(prevClose) && prevClose > 0 ? round4(prevClose) : 0,
+      volume,
+    });
+  }
+  return rows;
+}
+
+/**
+ * Downloads and parses NSE UDiFF CM Bhavcopy for a given YYYY-MM-DD date.
+ * Returns null if NSE returns HTTP 404 (holiday or not yet published).
+ */
+export async function fetchNseBhavcopyCandles(
+  dateStr: string,
+  allowedSymbols?: Set<string>,
+  timeoutMs = 15_000
+): Promise<BhavcopyCandle[] | null> {
+  const url = buildNseBhavcopyUrl(dateStr);
+  const resp = await httpRequestBuffer(url, {
+    headers: NSE_HEADERS,
+    timeoutMs,
+  });
+  if (resp.status === 404) return null;
+  if (!resp.ok) {
+    throw new Error(`NSE Bhavcopy HTTP ${resp.status} for ${dateStr}`);
+  }
+  const csvText = extractFirstCsvFromZip(resp.buffer);
+  return parseNseBhavcopyCsv(csvText, allowedSymbols);
+}
+
+/**
+ * Compares Bhavcopy's exchange-adjusted PrvsClsgPric against the latest stored close prior
+ * to that trade date. Mismatches (>2%) indicate a split, bonus, or demerger requiring
+ * split-adjusted history refresh so long-term moving averages and backtests stay valid.
+ */
+export function detectCorporateActionMismatches(
+  db: DuckDBClient,
+  bhavRows: BhavcopyCandle[],
+  thresholdPct = 0.02
+): string[] {
+  if (bhavRows.length === 0) return [];
+  const bhavDate = bhavRows[0].date;
+  const inList = bhavRows.map((r) => sqlLiteral(r.symbol)).join(", ");
+  const priorRows = db.query<{ symbol: string; close: number }>(
+    `SELECT symbol, close FROM (
+       SELECT symbol, close, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
+       FROM daily_ohlcv
+       WHERE date < DATE ${sqlLiteral(bhavDate)} AND symbol IN (${inList})
+     ) t WHERE rn = 1;`
+  );
+
+  const prevMap = new Map(priorRows.map((r) => [r.symbol, Number(r.close)]));
+  const mismatched: string[] = [];
+  for (const row of bhavRows) {
+    const storedPrev = prevMap.get(row.symbol);
+    if (!storedPrev || storedPrev <= 0 || row.prevClose <= 0) continue;
+    const relDiff = Math.abs(row.prevClose - storedPrev) / storedPrev;
+    if (relDiff > thresholdPct) {
+      mismatched.push(row.symbol);
+    }
+  }
+  return mismatched.sort();
+}
+
+function getSymbolCandleCounts(
+  db: DuckDBClient,
+  symbols: string[]
+): Map<string, number> {
+  if (symbols.length === 0) return new Map();
+  const inList = symbols.map((s) => sqlLiteral(s)).join(", ");
+  const rows = db.query<{ symbol: string; cnt: number }>(
+    `SELECT symbol, COUNT(*) AS cnt FROM daily_ohlcv WHERE symbol IN (${inList}) GROUP BY symbol;`
+  );
+  return new Map(rows.map((r) => [r.symbol, Number(r.cnt)]));
+}
+
+function determineRepairBackfillRange(db: DuckDBClient, requestedRange: string): string {
+  if (requestedRange !== "6mo") return requestedRange;
+  const spanRows = db.query<{ span_days: number | null }>(
+    "SELECT DATEDIFF('day', MIN(date), MAX(date)) AS span_days FROM daily_ohlcv;"
+  );
+  const span = Number(spanRows[0]?.span_days ?? 0);
+  if (span > 750) return "5y";
+  if (span > 380) return "2y";
+  if (span > 200) return "1y";
+  return requestedRange;
 }
 
 export async function fetchYahooDailyCandles(
@@ -129,13 +405,74 @@ export function upsertOhlcvRows(db: DuckDBClient, rows: OhlcvRow[], batchSize = 
   return inserted;
 }
 
+async function fetchYahooBatch(
+  symbols: string[],
+  rangeStr: string,
+  concurrency: number
+): Promise<{
+  ingested: Record<string, number>;
+  errors: Record<string, string>;
+  rows: OhlcvRow[];
+}> {
+  const ingested: Record<string, number> = {};
+  const errors: Record<string, string> = {};
+  const rows: OhlcvRow[] = [];
+
+  await mapWithConcurrency(symbols, concurrency, async (sym) => {
+    try {
+      const candles = await fetchYahooDailyCandles(sym, rangeStr);
+      ingested[sym] = candles.length;
+      rows.push(...candles);
+    } catch (err) {
+      errors[sym] = String(err);
+    }
+    await Bun.sleep(75);
+  });
+
+  return { ingested, errors, rows };
+}
+
+function collectBhavcopyWeekdays(endDate: string, calendarDays: number): string[] {
+  const end = new Date(`${endDate}T00:00:00Z`);
+  const dates: string[] = [];
+  for (let offset = calendarDays - 1; offset >= 0; offset--) {
+    const d = new Date(end.getTime());
+    d.setUTCDate(end.getUTCDate() - offset);
+    const wd = d.getUTCDay();
+    if (wd === 0 || wd === 6) continue;
+    dates.push(d.toISOString().slice(0, 10));
+  }
+  return dates;
+}
+
+async function repairSplitSymbols(
+  db: DuckDBClient,
+  mismatched: string[],
+  repairRange: string,
+  concurrency: number
+): Promise<{ repaired: number; errors: Record<string, string> }> {
+  if (mismatched.length === 0) return { repaired: 0, errors: {} };
+  const inList = mismatched.map((s) => sqlLiteral(s)).join(", ");
+  db.execute(`DELETE FROM daily_ohlcv WHERE symbol IN (${inList});`);
+  const res = await fetchYahooBatch(mismatched, repairRange, concurrency);
+  const repaired = upsertOhlcvRows(db, res.rows);
+  return { repaired, errors: res.errors };
+}
+
 export async function ingestWatchlist(params?: {
   dbPath?: string;
   watchlistPath?: string;
   symbols?: string[];
   rangeStr?: string;
+  explicitRange?: boolean;
   concurrency?: number;
+  source?: IngestSource;
+  date?: string;
+  bhavcopyDays?: number;
 }): Promise<{
+  source_used: string;
+  bhavcopy_dates: string[];
+  split_repaired: string[];
   ingested: Record<string, number>;
   errors: Record<string, string>;
   total_rows_upserted: number;
@@ -145,24 +482,130 @@ export async function ingestWatchlist(params?: {
   const symbols = params?.symbols?.length
     ? params.symbols.map(normalizeNseSymbol)
     : loadWatchlist(params?.watchlistPath ?? DEFAULT_WATCHLIST_PATH);
+  const symbolSet = new Set(symbols);
+
+  const source: IngestSource = params?.source ?? "auto";
+  const rangeStr = params?.rangeStr ?? "6mo";
+  const explicitRange = params?.explicitRange ?? false;
+  const concurrency = params?.concurrency ?? 4;
+  const targetDate = params?.date ?? getDefaultBhavcopyDate();
+  const bhavcopyDays = params?.bhavcopyDays ?? 0;
 
   const ingested: Record<string, number> = {};
   const errors: Record<string, string> = {};
-  const allRows: OhlcvRow[] = [];
+  const bhavcopyDatesUsed: string[] = [];
+  const splitRepairedSet = new Set<string>();
+  let totalUpserted = 0;
+  let sourceUsed = "yahoo";
 
-  await mapWithConcurrency(symbols, params?.concurrency ?? 4, async (sym) => {
-    try {
-      const candles = await fetchYahooDailyCandles(sym, params?.rangeStr ?? "6mo");
-      ingested[sym] = candles.length;
-      allRows.push(...candles);
-    } catch (err) {
-      errors[sym] = String(err);
+  const mergeCounts = (counts: Record<string, number>): void => {
+    for (const [sym, n] of Object.entries(counts)) {
+      ingested[sym] = (ingested[sym] ?? 0) + n;
     }
-    await Bun.sleep(75);
-  });
+  };
 
-  const total = upsertOhlcvRows(db, allRows);
-  return { ingested, errors, total_rows_upserted: total };
+  if (source === "yahoo") {
+    const res = await fetchYahooBatch(symbols, rangeStr, concurrency);
+    mergeCounts(res.ingested);
+    Object.assign(errors, res.errors);
+    totalUpserted += upsertOhlcvRows(db, res.rows);
+    return {
+      source_used: "yahoo",
+      bhavcopy_dates: [],
+      split_repaired: [],
+      ingested,
+      errors,
+      total_rows_upserted: totalUpserted,
+    };
+  }
+
+  // In auto mode, ensure new/incomplete symbols (or explicit --range runs) have split-adjusted baseline history
+  const seededSet = new Set<string>();
+  if (source === "auto") {
+    const counts = getSymbolCandleCounts(db, symbols);
+    const seedSymbols = explicitRange
+      ? symbols
+      : symbols.filter((s) => (counts.get(s) ?? 0) < 50);
+
+    if (seedSymbols.length > 0) {
+      const seedRes = await fetchYahooBatch(seedSymbols, rangeStr, concurrency);
+      mergeCounts(seedRes.ingested);
+      Object.assign(errors, seedRes.errors);
+      totalUpserted += upsertOhlcvRows(db, seedRes.rows);
+      for (const s of seedSymbols) {
+        if (!seedRes.errors[s]) seededSet.add(s);
+      }
+    }
+  }
+
+  // Fetch NSE UDiFF Bhavcopy (single day or multi-day window)
+  const candidateDates =
+    bhavcopyDays > 0 ? collectBhavcopyWeekdays(targetDate, bhavcopyDays) : [targetDate];
+  const repairRange = determineRepairBackfillRange(db, rangeStr);
+  let lastDaySymbols = new Set<string>();
+
+  for (const d of candidateDates) {
+    try {
+      const dayRows = await fetchNseBhavcopyCandles(d, symbolSet);
+      if (!dayRows || dayRows.length === 0) continue;
+
+      bhavcopyDatesUsed.push(d);
+      lastDaySymbols = new Set(dayRows.map((r) => r.symbol));
+
+      const mismatches = detectCorporateActionMismatches(db, dayRows);
+      if (mismatches.length > 0) {
+        for (const m of mismatches) splitRepairedSet.add(m);
+        const rep = await repairSplitSymbols(db, mismatches, repairRange, concurrency);
+        totalUpserted += rep.repaired;
+        Object.assign(errors, rep.errors);
+      }
+
+      totalUpserted += upsertOhlcvRows(db, dayRows);
+      for (const r of dayRows) {
+        ingested[r.symbol] = (ingested[r.symbol] ?? 0) + 1;
+      }
+    } catch (err) {
+      errors[`bhavcopy:${d}`] = String(err);
+    }
+  }
+
+  if (bhavcopyDatesUsed.length > 0) {
+    sourceUsed = seededSet.size > 0 ? "yahoo+nse_bhavcopy" : "nse_bhavcopy";
+    // Fallback to Yahoo only for symbols absent from Bhavcopy (e.g. renamed NSE tickers like ICICIPRULI)
+    if (source === "auto") {
+      const missingFromBhav = symbols.filter(
+        (s) => !lastDaySymbols.has(s) && !seededSet.has(s)
+      );
+      if (missingFromBhav.length > 0) {
+        const missRes = await fetchYahooBatch(missingFromBhav, "5d", concurrency);
+        mergeCounts(missRes.ingested);
+        Object.assign(errors, missRes.errors);
+        totalUpserted += upsertOhlcvRows(db, missRes.rows);
+        if (Object.keys(missRes.ingested).length > 0) {
+          sourceUsed = `${sourceUsed}+yahoo_missing`;
+        }
+      }
+    }
+  } else if (source === "auto") {
+    // Bhavcopy not published yet (e.g. pre-16:30 IST) or market holiday -> fallback to Yahoo for unseeded symbols
+    const remaining = symbols.filter((s) => !seededSet.has(s));
+    if (remaining.length > 0) {
+      const fbRes = await fetchYahooBatch(remaining, "5d", concurrency);
+      mergeCounts(fbRes.ingested);
+      Object.assign(errors, fbRes.errors);
+      totalUpserted += upsertOhlcvRows(db, fbRes.rows);
+      sourceUsed = "yahoo_fallback";
+    }
+  }
+
+  return {
+    source_used: sourceUsed,
+    bhavcopy_dates: bhavcopyDatesUsed,
+    split_repaired: Array.from(splitRepairedSet).sort(),
+    ingested,
+    errors,
+    total_rows_upserted: totalUpserted,
+  };
 }
 
 if (import.meta.main) {
@@ -170,7 +613,10 @@ if (import.meta.main) {
     options: {
       db: { type: "string", default: DEFAULT_DB_PATH },
       watchlist: { type: "string", default: DEFAULT_WATCHLIST_PATH },
-      range: { type: "string", default: "6mo" },
+      range: { type: "string" },
+      source: { type: "string", default: "auto" },
+      date: { type: "string" },
+      "bhavcopy-days": { type: "string" },
       csv: { type: "string" },
       concurrency: { type: "string", default: "8" },
       symbols: { type: "string" },
@@ -184,6 +630,11 @@ if (import.meta.main) {
     const count = upsertOhlcvRows(db, rows);
     console.log(JSON.stringify({ source: values.csv, rows_upserted: count }, null, 2));
   } else {
+    const src = values.source as IngestSource;
+    if (!["auto", "bhavcopy", "yahoo"].includes(src)) {
+      console.error(`Invalid --source ${values.source}. Expected auto|bhavcopy|yahoo.`);
+      process.exit(1);
+    }
     const symbols = values.symbols
       ? values.symbols.split(",").map((s) => s.trim()).filter(Boolean)
       : undefined;
@@ -191,8 +642,12 @@ if (import.meta.main) {
       dbPath: values.db,
       watchlistPath: values.watchlist,
       symbols,
-      rangeStr: values.range,
+      rangeStr: values.range ?? "6mo",
+      explicitRange: values.range !== undefined,
       concurrency: Number(values.concurrency),
+      source: src,
+      date: values.date,
+      bhavcopyDays: values["bhavcopy-days"] ? Number(values["bhavcopy-days"]) : undefined,
     });
     console.log(JSON.stringify(summary, null, 2));
     if (summary.total_rows_upserted === 0 && Object.keys(summary.errors).length > 0) {

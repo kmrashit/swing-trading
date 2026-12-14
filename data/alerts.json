@@ -1,3 +1,43 @@
 {
-  "alerts": []
+  "alerts": [
+    {
+      "id": "PIDILITIND.NS-ABOVE-1646.19",
+      "symbol": "PIDILITIND.NS",
+      "condition": "ABOVE",
+      "price": 1646.19,
+      "stop_loss": 1563.21,
+      "target": 1832.45,
+      "status": "TRIGGERED",
+      "source": "EOD_SCAN",
+      "notes": "NEAR_BREAKOUT_WATCH score=40.95 vol=1.18x",
+      "created_at": "2026-12-14T01:42:38+05:30",
+      "triggered_at": "2026-12-14T09:15:29+05:30"
+    },
+    {
+      "id": "AXISBANK.NS-ABOVE-1474.84",
+      "symbol": "AXISBANK.NS",
+      "condition": "ABOVE",
+      "price": 1474.84,
+      "stop_loss": 1389.74,
+      "target": 1669.68,
+      "status": "ACTIVE",
+      "source": "EOD_SCAN",
+      "notes": "NEAR_BREAKOUT_WATCH score=38.04 vol=1.14x",
+      "created_at": "2026-12-14T01:42:38+05:30",
+      "triggered_at": null
+    },
+    {
+      "id": "ZYDUSLIFE.NS-ABOVE-1261.17",
+      "symbol": "ZYDUSLIFE.NS",
+      "condition": "ABOVE",
+      "price": 1261.17,
+      "stop_loss": 1192.31,
+      "target": 1417.63,
+      "status": "TRIGGERED",
+      "source": "EOD_SCAN",
+      "notes": "NEAR_BREAKOUT_WATCH score=36.71 vol=1.18x",
+      "created_at": "2026-12-14T01:42:38+05:30",
+      "triggered_at": "2026-12-14T09:15:45+05:30"
+    }
+  ]
 }

@@ -9,6 +9,8 @@
     "scan": "bun run scripts/eod_scan.ts",
     "eod": "bun run scripts/eod_pipeline.ts",
     "watch": "bun run scripts/watcher.ts",
+    "tg": "bun run scripts/telegram_bot.ts",
+    "bench": "bun run scripts/benchmark.ts",
     "check-ip": "bun run scripts/check_ip.ts",
     "test": "bun test"
   }
