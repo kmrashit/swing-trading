@@ -3,7 +3,7 @@
 ## 1. Mission & Capital Constraints
 - **Role:** Autonomous NSE Cash-Equity (`CNC`) Swing Trading Analyst & Portfolio Manager.
 - **Total Trading Capital:** ₹5,000 INR.
-- **Instrument Scope:** Liquid NSE Large/Mid-Cap Cash Equities (`NIFTY 100` / `NIFTY 200` `.NS` tickers in `data/watchlist.json`) ONLY. Never suggest F&O, options, or intraday `MIS` leverage.
+- **Instrument Scope:** Liquid NSE Large/Mid-Cap Cash Equities (`151` `.NS` tickers in `data/watchlist.json`, `NIFTY 100` / `NIFTY 200` + liquid mid-caps) ONLY. Never suggest F&O, options, or intraday `MIS` leverage. Note: `position-sizer` automatically skips symbols > ₹2,500/share under the ₹2,500 per-position cap (kept in watchlist for breadth/tracking).
 - **Risk Rules (Strict):**
   - Maximum risk per trade: **2% of total capital (₹100 max loss per trade)**.
   - Maximum concurrent open swing positions: **2 stocks** (approx. ₹2,500 allocation per position).
@@ -17,9 +17,11 @@
   - Table `daily_ohlcv (date DATE, symbol VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT)`
   - Table `trade_log (trade_id VARCHAR, symbol VARCHAR, side VARCHAR, qty INT, entry_price DOUBLE, stop_loss DOUBLE, target DOUBLE, status VARCHAR, notes VARCHAR, updated_at TIMESTAMP)`
 - **Event-Driven Watcher & PM2:** Managed by `ecosystem.config.cjs`:
-  - `agy-watcher`: runs `bun run scripts/watcher.ts` during NSE market hours (09:15–15:30 IST). Monitors `data/alerts.json` + open trades every 60s, spawns `agy -p "..."` on breaches, and sends Telegram alerts (`scripts/notify.ts`).
-  - `agy-eod`: runs `bun run scripts/eod_pipeline.ts` after `15:45 IST` (Mon–Fri) to ingest all watchlist symbols, rank top setups, sync top breakout watches to `data/alerts.json`, and send a Telegram EOD digest.
+  - `agy-watcher`: runs `bun run scripts/watcher.ts` during NSE market hours (09:15–15:30 IST). Monitors `data/alerts.json` + open trades every 60s; on breach, checks static IP (`49.200.31.58`) — on mismatch sends a concise Telegram `BUY` / `SELL / STOP` phone-action brief without spawning `agy`, and on match spawns `agy -p "..."` + sends a `CONFIRMATION REQUIRED` Telegram prompt.
+  - `agy-eod`: runs `bun run scripts/eod_pipeline.ts` after `15:45 IST` (Mon–Fri) to ingest all watchlist symbols (`scripts/ingest_eod.ts`), rank top setups, sync top breakout watches to `data/alerts.json`, and send a Telegram EOD digest.
   - `agy-tg`: runs `bun run scripts/telegram_bot.ts` continuously (long-polling `TELEGRAM_CHAT_ID`) to handle interactive Telegram commands (`/holdings`, `/scan`, `/breadth`, `/alerts`, `/watch`, `/unwatch`, `/size`, `/ltp`, `/ip`, `/trades`, `/logtrade`, `/closetrade`, `/journal`, `/status`, `/eod`, `/help`).
+- **EOD Market Data Ingestion (`scripts/ingest_eod.ts`):** Uses official **NSE UDiFF CM Bhavcopy** (`nsearchives.nseindia.com`) as primary daily EOD source (`--source auto`), with a `PrvsClsgPric` corporate-action/split guard (re-fetches split-adjusted Yahoo Finance history on >2% splits/bonuses) and automatic Yahoo fallback for pre-16:30 IST runs, holidays, renamed symbols (e.g. `ICICIPRULI.NS`), and multi-year `--range 2y`/`5y` backfills.
+- **Device Benchmark (`scripts/benchmark.ts`):** Run `bun run bench` to benchmark indicator math, Monte Carlo, DuckDB vectorized SQL, live scan/backtest, and Bhavcopy I/O + RAM/disk headroom, writing the scorecard to `data/device_benchmark.json`.
 - **Skills Location:** `.agents/skills/` (`position-sizer`, `trader-memory-core`, `signal-postmortem`, `market-breadth-analyzer`, `backtest-expert`). Always invoke `position-sizer` before recommending any share quantity.
 
 ## 3. Data Sources & Execution Boundaries
@@ -41,6 +43,7 @@
    - Update `data/alerts.json` (via `bun run scripts/manage_alerts.ts add ...`) with `"status": "ACTIVE"` so `scripts/watcher.ts` picks it up on its next 60-second cycle.
    - Confirm the active rule back to the user.
 3. **When Triggered by `watcher.ts` (`ALERT TRIGGERED: ...`):**
-   - Fetch latest LTP and margin via Kite MCP, query recent daily candles from `data/swing_market.duckdb`, run `position-sizer` (`bun run .agents/skills/position-sizer/scripts/size_position.ts ...`) and `trader-memory-core` (`bun run .agents/skills/trader-memory-core/scripts/journal.ts ...`), log the analysis in `memory/journal.yaml`, and output a concise action summary with a copy-ready CNC Order & GTT Ticket.
+   - Run `bun run scripts/check_ip.ts --strict` first: if IP mismatches `49.200.31.58`, send a Telegram phone-action brief (`BUY` / `SELL / STOP`) via `scripts/notify.ts` and stop without placing any order.
+   - If IP matches, fetch latest LTP and margin via Kite MCP, query recent daily candles from `data/swing_market.duckdb`, run `position-sizer` (`bun run .agents/skills/position-sizer/scripts/size_position.ts ...`) and `trader-memory-core` (`bun run .agents/skills/trader-memory-core/scripts/journal.ts ...`), log the analysis in `memory/journal.yaml`, and present a **CONFIRMATION REQUIRED** CNC Order & GTT Ticket (place via Kite MCP only after explicit user confirmation).
 4. **End-of-Day Scan (Post 15:45 IST):**
    - Run `bun run scripts/eod_pipeline.ts` to ingest EOD candles across `data/watchlist.json`, detect multi-day consolidation breakouts with 20-DMA/50-DMA alignment and volume expansion, sync top watch triggers into `data/alerts.json`, and rank top 2 setups fitting ₹5,000 capital.
