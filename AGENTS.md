@@ -19,18 +19,23 @@
 - **Event-Driven Watcher & PM2:** Managed by `ecosystem.config.cjs`:
   - `agy-watcher`: runs `bun run scripts/watcher.ts` during NSE market hours (09:15–15:30 IST). Monitors `data/alerts.json` + open trades every 60s, spawns `agy -p "..."` on breaches, and sends Telegram alerts (`scripts/notify.ts`).
   - `agy-eod`: runs `bun run scripts/eod_pipeline.ts` after `15:45 IST` (Mon–Fri) to ingest all watchlist symbols, rank top setups, sync top breakout watches to `data/alerts.json`, and send a Telegram EOD digest.
+  - `agy-tg`: runs `bun run scripts/telegram_bot.ts` continuously (long-polling `TELEGRAM_CHAT_ID`) to handle interactive Telegram commands (`/holdings`, `/scan`, `/breadth`, `/alerts`, `/watch`, `/unwatch`, `/size`, `/ltp`, `/ip`, `/trades`, `/logtrade`, `/closetrade`, `/journal`, `/status`, `/eod`, `/help`).
 - **Skills Location:** `.agents/skills/` (`position-sizer`, `trader-memory-core`, `signal-postmortem`, `market-breadth-analyzer`, `backtest-expert`). Always invoke `position-sizer` before recommending any share quantity.
 
 ## 3. Data Sources & Execution Boundaries
 - **Zerodha Kite MCP (`kite` server):** Connected via `.agents/mcp_config.json` (`https://mcp.kite.trade/mcp`).
   - Use Kite MCP tools to inspect live Demat holdings, open positions, available cash margin, GTT orders, and real-time quotes (`LTP`).
-  - **Safety Boundary:** Kite MCP is read-only for live execution. Never claim an order was auto-executed on Zerodha unless confirmed in holdings. Always output a clean, copy-ready **CNC Order & GTT Ticket** (`Symbol`, `Qty`, `Limit Entry`, `GTT Stop-Loss`, `GTT Target`, `Max ₹ Risk`).
-- **Static IP Rule:** Outbound API calls are restricted to the whitelisted static IPv4 address (`ALLOWED_STATIC_IP` in `.env`). Run `bun run scripts/check_ip.ts` and never trigger order-related workflows if IP verification fails.
+  - **IP-Gated & Confirmation-First Execution Boundary:**
+    1. **Always check static IP first** via `bun run scripts/check_ip.ts --strict` against `ALLOWED_STATIC_IP` (`49.200.31.58` in `.env`) before placing, modifying, or cancelling any order or GTT.
+    2. **If Static IP mismatches (or check fails):** Do **NOT** place any order or GTT via Kite MCP. Immediately send a Telegram brief via `bun run scripts/notify.ts --message "..."` summarizing **BUY** or **SELL / STOP**, symbol, qty, price/limit, stop-loss, target, and max risk so the user can execute it manually from their phone.
+    3. **If Static IP matches (`49.200.31.58`):** Present the clean **CNC Order & GTT Ticket** (`Symbol`, `Qty`, `Limit Entry`, `GTT Stop-Loss`, `GTT Target`, `Max ₹ Risk`) and **ask the user for explicit confirmation**. Only after the user confirms, submit via Kite MCP (`orders` / `gtt`), share any `approval_url` if returned, and verify execution in `orders` / `portfolio`. Never claim an order was executed unless confirmed in Kite orders/holdings.
+- **Static IP Rule:** Outbound order-related API calls are restricted to `ALLOWED_STATIC_IP=49.200.31.58` in `.env`. Run `bun run scripts/check_ip.ts --strict` before any order workflow; on mismatch, fall back to Telegram phone-action notification (`scripts/notify.ts`).
 
 ## 4. Standard Operating Workflows
 1. **When User Asks "Show Holdings" or "Portfolio Status":**
    - Query Zerodha Kite MCP for current holdings, open positions, and available cash margin.
    - Cross-reference against `data/alerts.json`, `trade_log` in `data/swing_market.duckdb`, and `scripts/hold_guard.ts` (`trading_days_held`).
+   - Save/refresh `data/kite_snapshot.json` (`synced_at`, `available_cash_inr`, `holdings`) so Telegram `/holdings` stays up to date.
    - Display a concise Markdown table: `Symbol | Qty | Avg Cost | LTP | P&L (₹ / %) | Active Stop-Loss | Target`.
 2. **When User Sets a Watch/Alert (e.g., "Watch RELIANCE above 1340 or stop at 1280"):**
    - Update `data/alerts.json` (via `bun run scripts/manage_alerts.ts add ...`) with `"status": "ACTIVE"` so `scripts/watcher.ts` picks it up on its next 60-second cycle.

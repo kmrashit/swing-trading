@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { verifyStaticIp } from "./check_ip.ts";
+import { verifyStaticIp, type StaticIpCheckResult } from "./check_ip.ts";
 import {
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
@@ -10,10 +10,16 @@ import {
   normalizeNseSymbol,
 } from "./common.ts";
 import { DuckDBClient } from "./db.ts";
-import { evaluateHoldGuard, fetchOpenTrades, type HoldGuardDecision } from "./hold_guard.ts";
+import {
+  evaluateHoldGuard,
+  fetchOpenTrades,
+  type HoldGuardDecision,
+  type OpenTradeRecord,
+} from "./hold_guard.ts";
 import { fetchYahooChartJson, httpRequest } from "./http.ts";
 import { loadAlerts, saveAlerts, type AlertRule } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
+import { calculatePositionSize } from "./sizing.ts";
 
 export function isNseMarketHours(now: Date = new Date()): boolean {
   const ist = getIstParts(now);
@@ -89,10 +95,72 @@ export function buildTriggerPrompt(alert: AlertRule, ltp: number): string {
     `ALERT TRIGGERED: ${alert.symbol} hit ${ltp.toFixed(2)} ` +
     `(rule: ${alert.condition} ${alert.price.toFixed(2)}, ` +
     `stop_loss=${alert.stop_loss}, target=${alert.target}, notes=${alert.notes}). ` +
-    "Fetch latest LTP and margin via Kite MCP, query recent daily candles from " +
-    "data/swing_market.duckdb, run position-sizer and trader-memory-core, log in " +
-    "memory/journal.yaml, and output a concise action summary."
+    "First run bun run scripts/check_ip.ts --strict. If IP mismatches ALLOWED_STATIC_IP, " +
+    "send a Telegram brief for phone execution and STOP without placing any order. " +
+    "If static IP matches, fetch latest LTP and margin via Kite MCP, query recent daily candles " +
+    "from data/swing_market.duckdb, run position-sizer and trader-memory-core, log in " +
+    "memory/journal.yaml, and trigger a CONFIRMATION REQUIRED CNC Order & GTT Ticket " +
+    "(do NOT place any order until the user explicitly confirms)."
   );
+}
+
+async function checkStaticIpSafe(
+  verifyIpFn?: () => Promise<StaticIpCheckResult>
+): Promise<StaticIpCheckResult> {
+  const configured = (process.env.ALLOWED_STATIC_IP ?? "").trim();
+  if (!configured && !verifyIpFn) {
+    return {
+      ok: true,
+      status: "UNCONFIGURED",
+      current_ip: "UNCHECKED",
+      expected_ip: null,
+    };
+  }
+  try {
+    return verifyIpFn ? await verifyIpFn() : await verifyStaticIp(undefined, true);
+  } catch (err) {
+    return {
+      ok: false,
+      status: "MISMATCH",
+      current_ip: `ERROR(${String(err).slice(0, 60)})`,
+      expected_ip: configured || null,
+    };
+  }
+}
+
+function buildIpMismatchAlertMessage(params: {
+  symbol: string;
+  action: "BUY" | "SELL / STOP";
+  ltp: number;
+  ruleText: string;
+  qty?: number;
+  stopLoss?: number;
+  target?: number;
+  maxRiskInr?: number;
+  ipCheck: StaticIpCheckResult;
+}): string {
+  const lines = [
+    `⚠️ *STATIC IP MISMATCH — PHONE ACTION NEEDED*`,
+    `Action: *${params.action} ${params.symbol}* @ *₹${params.ltp.toFixed(2)}*`,
+    `Trigger: ${params.ruleText}`,
+  ];
+  if (params.qty && params.qty > 0) {
+    lines.push(`Qty: *${params.qty}* CNC`);
+  }
+  if (params.stopLoss && params.stopLoss > 0) {
+    lines.push(`Stop-Loss: ₹${params.stopLoss.toFixed(2)}`);
+  }
+  if (params.target && params.target > 0) {
+    lines.push(`Target: ₹${params.target.toFixed(2)}`);
+  }
+  if (params.maxRiskInr && params.maxRiskInr > 0) {
+    lines.push(`Max Risk: ₹${params.maxRiskInr.toFixed(2)}`);
+  }
+  lines.push(
+    `IP Check: \`${params.ipCheck.current_ip}\` != \`${params.ipCheck.expected_ip ?? "UNSET"}\``,
+    `Static IP is disconnected — please handle this order/stop on your phone via Kite.`
+  );
+  return lines.join("\n");
 }
 
 export async function runCycle(options?: {
@@ -104,20 +172,31 @@ export async function runCycle(options?: {
   skipIpCheck?: boolean;
   skipNotify?: boolean;
   asOfDate?: string;
+  verifyIpFn?: () => Promise<StaticIpCheckResult>;
+  notifyFn?: typeof sendTelegramMessage;
 }): Promise<{
-  triggered: Array<{ id: string; symbol: string; ltp: number; prompt: string; dry_run: boolean }>;
+  triggered: Array<{
+    id: string;
+    symbol: string;
+    ltp: number;
+    prompt: string;
+    dry_run: boolean;
+    action_mode: "CONFIRMATION_REQUIRED" | "PHONE_TELEGRAM_BRIEF";
+  }>;
   hold_decisions: HoldGuardDecision[];
+  ip_check?: StaticIpCheckResult;
 }> {
   loadEnvFile();
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const dbPath = options?.dbPath ?? DEFAULT_DB_PATH;
   const alerts = loadAlerts(alertsPath);
   const activeAlerts = alerts.filter((a) => a.status === "ACTIVE");
+  const notifyFn = options?.notifyFn ?? sendTelegramMessage;
 
   const db = new DuckDBClient(dbPath);
   db.initSchema();
   const openTrades = fetchOpenTrades(db);
-  const openTradeMap = new Map(openTrades.map((t) => [t.symbol, t]));
+  const openTradeMap = new Map<string, OpenTradeRecord>(openTrades.map((t) => [t.symbol, t]));
 
   const symbols = Array.from(
     new Set([
@@ -144,21 +223,14 @@ export async function runCycle(options?: {
   }
   const holdBySymbol = new Map(holdDecisions.map((d) => [d.symbol, d]));
 
-  // 2. Evaluate active alerts
-  const triggered: Array<{ id: string; symbol: string; ltp: number; prompt: string; dry_run: boolean }> = [];
-  let updated = false;
-
+  // Pre-scan actionable alerts so IP is checked at most once per cycle when needed
+  const actionableAlerts: Array<{ alert: AlertRule; sym: string; ltp: number }> = [];
   for (const alert of alerts) {
     const sym = normalizeNseSymbol(alert.symbol);
     const ltp = ltpMap[sym];
     if (ltp === undefined || !isAlertBreached(alert, ltp)) continue;
+    if (openTradeMap.has(sym) && alert.condition === "ABOVE") continue;
 
-    // Skip entry ABOVE alerts if we already hold an OPEN position in this symbol
-    if (openTradeMap.has(sym) && alert.condition === "ABOVE") {
-      continue;
-    }
-
-    // Enforce min-hold guard on TARGET/sell alerts for OPEN positions
     const holdDecision = holdBySymbol.get(sym);
     if (
       holdDecision &&
@@ -167,18 +239,82 @@ export async function runCycle(options?: {
     ) {
       continue;
     }
+    actionableAlerts.push({ alert, sym, ltp });
+  }
 
-    if (!options?.skipIpCheck && (process.env.ALLOWED_STATIC_IP ?? "").trim()) {
-      const ipCheck = await verifyStaticIp(undefined, true);
-      if (!ipCheck.ok) {
-        throw new Error(`Static IP check failed (${JSON.stringify(ipCheck)}); aborting trigger for ${sym}.`);
-      }
+  const actionableHolds = holdDecisions.filter((d) => d.allow_sell_evaluation);
+  let ipCheck: StaticIpCheckResult | undefined;
+  if (actionableAlerts.length > 0 || actionableHolds.length > 0) {
+    if (options?.skipIpCheck) {
+      ipCheck = { ok: true, status: "UNCONFIGURED", current_ip: "SKIPPED", expected_ip: null };
+    } else {
+      ipCheck = await checkStaticIpSafe(options?.verifyIpFn);
     }
+  }
 
+  // 2. Evaluate actionable alerts
+  const triggered: Array<{
+    id: string;
+    symbol: string;
+    ltp: number;
+    prompt: string;
+    dry_run: boolean;
+    action_mode: "CONFIRMATION_REQUIRED" | "PHONE_TELEGRAM_BRIEF";
+  }> = [];
+  let updated = false;
+
+  for (const { alert, sym, ltp } of actionableAlerts) {
     const prompt = buildTriggerPrompt(alert, ltp);
     alert.status = "TRIGGERED";
     alert.triggered_at = getIstParts().iso;
     updated = true;
+
+    const ipConnected = ipCheck?.ok ?? true;
+    const isBuy = alert.condition === "ABOVE";
+    const openPos = openTradeMap.get(sym);
+
+    if (!ipConnected && ipCheck) {
+      let qty = openPos?.qty;
+      let maxRiskInr: number | undefined;
+      if (isBuy && alert.stop_loss > 0 && alert.target > 0) {
+        const sized = calculatePositionSize({
+          symbol: sym,
+          entryPrice: ltp,
+          stopLoss: alert.stop_loss,
+          target: alert.target,
+          openPositionsCount: openTrades.length,
+        });
+        if (sized.approved) {
+          qty = sized.qty;
+          maxRiskInr = sized.max_risk_inr;
+        }
+      }
+
+      if (!options?.skipNotify) {
+        const msg = buildIpMismatchAlertMessage({
+          symbol: sym,
+          action: isBuy ? "BUY" : "SELL / STOP",
+          ltp,
+          ruleText: `${alert.condition} ₹${alert.price.toFixed(2)}`,
+          qty,
+          stopLoss: alert.stop_loss || openPos?.stop_loss,
+          target: alert.target || openPos?.target,
+          maxRiskInr,
+          ipCheck,
+        });
+        await notifyFn(msg, { parseMode: "Markdown" });
+      }
+
+      triggered.push({
+        id: alert.id,
+        symbol: sym,
+        ltp,
+        prompt,
+        dry_run: Boolean(options?.dryRun),
+        action_mode: "PHONE_TELEGRAM_BRIEF",
+      });
+      continue;
+    }
 
     let agyOutput = "";
     if (!options?.dryRun) {
@@ -192,15 +328,16 @@ export async function runCycle(options?: {
 
     if (!options?.skipNotify) {
       const msgLines = [
-        `🔔 *ALERT TRIGGERED: ${sym}*`,
-        `LTP: *₹${ltp.toFixed(2)}* (${alert.condition} ₹${alert.price.toFixed(2)})`,
+        `✅ *Static IP Connected (${ipCheck?.current_ip ?? "OK"}) — CONFIRMATION REQUIRED*`,
+        `Action: *${isBuy ? "BUY" : "SELL / STOP"} ${sym}* @ *₹${ltp.toFixed(2)}* (${alert.condition} ₹${alert.price.toFixed(2)})`,
       ];
       if (alert.stop_loss) msgLines.push(`Suggested SL: ₹${alert.stop_loss.toFixed(2)}`);
       if (alert.target) msgLines.push(`Suggested Target: ₹${alert.target.toFixed(2)}`);
       if (agyOutput) {
-        msgLines.push(`\n${agyOutput.slice(0, 2800)}`);
+        msgLines.push(`\n${agyOutput.slice(0, 2600)}`);
       }
-      await sendTelegramMessage(msgLines.join("\n"), { parseMode: "Markdown" });
+      msgLines.push(`\nReply to confirm before placing order via Kite MCP.`);
+      await notifyFn(msgLines.join("\n"), { parseMode: "Markdown" });
     }
 
     triggered.push({
@@ -209,15 +346,32 @@ export async function runCycle(options?: {
       ltp,
       prompt,
       dry_run: Boolean(options?.dryRun),
+      action_mode: "CONFIRMATION_REQUIRED",
     });
   }
 
-  // Also alert immediately via Telegram if an OPEN position hits STOP_LOSS_EXIT / TARGET_HIT / TIME_STOP_REVIEW
-  if (!options?.skipNotify) {
-    for (const d of holdDecisions) {
-      if (d.allow_sell_evaluation) {
-        await sendTelegramMessage(
-          `📌 *Position Action (${d.symbol})*: *${d.action}*\n${d.reason}`,
+  // 3. Notify on open-position STOP_LOSS_EXIT / TARGET_HIT / TIME_STOP_REVIEW
+  if (!options?.skipNotify && actionableHolds.length > 0) {
+    const ipConnected = ipCheck?.ok ?? true;
+    for (const d of actionableHolds) {
+      const pos = openTradeMap.get(d.symbol);
+      if (!ipConnected && ipCheck) {
+        const msg = buildIpMismatchAlertMessage({
+          symbol: d.symbol,
+          action: "SELL / STOP",
+          ltp: d.ltp,
+          ruleText: `${d.action} — ${d.reason}`,
+          qty: pos?.qty,
+          stopLoss: pos?.stop_loss,
+          target: pos?.target,
+          ipCheck,
+        });
+        await notifyFn(msg, { parseMode: "Markdown" });
+      } else {
+        await notifyFn(
+          `✅ *Static IP Connected — CONFIRMATION REQUIRED (SELL / STOP)*\n` +
+            `*${d.symbol}* (${pos?.qty ?? "?"} qty) @ *₹${d.ltp.toFixed(2)}* — *${d.action}*\n` +
+            `${d.reason}\nReply to confirm exit order via Kite MCP.`,
           { parseMode: "Markdown" }
         );
       }
@@ -228,7 +382,7 @@ export async function runCycle(options?: {
     saveAlerts(alerts, alertsPath);
   }
 
-  return { triggered, hold_decisions: holdDecisions };
+  return { triggered, hold_decisions: holdDecisions, ip_check: ipCheck };
 }
 
 if (import.meta.main) {

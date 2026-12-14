@@ -1,0 +1,101 @@
+{
+  "generated_at": "2026-12-14T21:44:48+05:30",
+  "telemetry": {
+    "arch": "arm64",
+    "cpu_model": "Kryo-4XX-Gold + Kryo-4XX-Silver",
+    "cpu_cores": 8,
+    "cpu_max_mhz": 2304,
+    "load_avg_1m": 2.86,
+    "load_avg_5m": 2.9,
+    "mem_total_mb": 7620.9,
+    "mem_available_mb": 2406.1,
+    "swap_total_mb": 3810.45,
+    "swap_used_mb": 1548.4,
+    "disk_total_gb": 104.82,
+    "disk_free_gb": 40.77,
+    "duckdb_size_mb": 3.51,
+    "process_rss_mb": 22.61
+  },
+  "overall_score": 96,
+  "overall_grade": "S",
+  "departments": [
+    {
+      "department": "indicator_math_cpu",
+      "score": 100,
+      "grade": "S",
+      "elapsed_ms": 24.22,
+      "throughput": "10,321,426 bars/s",
+      "details": {
+        "symbols": 200,
+        "bars_per_symbol": 1250,
+        "total_bars": 250000,
+        "bars_per_sec": 10321426,
+        "checksum": 318355.42
+      }
+    },
+    {
+      "department": "strategy_monte_carlo",
+      "score": 100,
+      "grade": "S",
+      "elapsed_ms": 22.24,
+      "throughput": "89,910 sims/s",
+      "details": {
+        "simulations": 2000,
+        "trades_per_sim": 250,
+        "total_simulated_trades": 500000,
+        "sims_per_sec": 89910,
+        "best_sharpe": 11.27
+      }
+    },
+    {
+      "department": "duckdb_vector_sql",
+      "score": 90,
+      "grade": "S",
+      "elapsed_ms": 585.57,
+      "throughput": "515,107 rows/s (query)",
+      "details": {
+        "synthetic_rows": 100000,
+        "write_ms": 391.44,
+        "window_query_ms": 194.13,
+        "matched_signals": 0,
+        "live_db_query_ms": 137.84,
+        "live_db_aligned_rows": 4512
+      }
+    },
+    {
+      "department": "live_scan_and_backtest",
+      "score": 98,
+      "grade": "S",
+      "elapsed_ms": 882.67,
+      "throughput": "151 symbols in 882.67 ms",
+      "details": {
+        "watchlist_symbols": 151,
+        "breadth_ms": 195.21,
+        "scan_ms": 376.82,
+        "backtest_ms": 310.64,
+        "scan_candidates": 3,
+        "backtest_trades": 4,
+        "breadth_evaluated": 151
+      }
+    },
+    {
+      "department": "bhavcopy_io_and_headroom",
+      "score": 94,
+      "grade": "S",
+      "elapsed_ms": 44.16,
+      "throughput": "67,940 rows/s",
+      "details": {
+        "bhavcopy_rows_parsed": 3000,
+        "zip_kb": 21.31,
+        "io_score": 90,
+        "ram_headroom_score": 96,
+        "disk_headroom_score": 100
+      }
+    }
+  ],
+  "recommendations": [
+    "Storage is ample (40.77 GB free; current DuckDB is 3.51 MB). No need to uninstall apps for disk space.",
+    "Background Android apps are using memory (2406.1 MB available, 1548.4 MB in swap). Removing/freezing heavy background Android apps will noticeably reduce swap thrashing when running agy CLI + large DuckDB backtests, though Bun daemons (agy-watcher + agy-tg) only need ~40 MB total.",
+    "Full 151-stock breadth + EOD scan + backtest completed in 882.67 ms — this Snapdragon 732G ARM64 phone handles multi-year daily/swing quant workloads easily."
+  ]
+}

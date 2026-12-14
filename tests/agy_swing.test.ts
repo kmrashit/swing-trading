@@ -1,16 +1,28 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 
+import { runDeviceBenchmark } from "../scripts/benchmark.ts";
 import { normalizeNseSymbol } from "../scripts/common.ts";
 import { DuckDBClient } from "../scripts/db.ts";
 import { runEodScan } from "../scripts/eod_scan.ts";
 import { countTradingDaysHeld, evaluateHoldGuard } from "../scripts/hold_guard.ts";
-import { loadWatchlist, upsertOhlcvRows, type OhlcvRow } from "../scripts/ingest_eod.ts";
+import {
+  buildNseBhavcopyUrl,
+  detectCorporateActionMismatches,
+  extractFirstCsvFromZip,
+  getDefaultBhavcopyDate,
+  loadWatchlist,
+  parseNseBhavcopyCsv,
+  upsertOhlcvRows,
+  type OhlcvRow,
+} from "../scripts/ingest_eod.ts";
 import { loadAlerts, syncEodWatchAlerts, upsertAlert } from "../scripts/manage_alerts.ts";
 import { sendTelegramMessage } from "../scripts/notify.ts";
 import { calculatePositionSize, countOpenPositions, formatCncTicket } from "../scripts/sizing.ts";
+import { handleTelegramCommand } from "../scripts/telegram_bot.ts";
 import { isAlertBreached, isNseMarketHours, runCycle } from "../scripts/watcher.ts";
 import { runBacktest } from "../.agents/skills/backtest-expert/scripts/backtest.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
@@ -317,6 +329,302 @@ describe("agy-swing Bun suite", () => {
       const byTag = queryJournal({ tag: "breakout", regime: "RISK_ON", journalPath: jPath });
       expect(byTag.length).toBe(1);
       expect(byTag[0].symbol).toBe("RELIANCE.NS");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("NSE UDiFF Bhavcopy ZIP/CSV parsing and corporate-action split guard", () => {
+    expect(buildNseBhavcopyUrl("2026-12-11")).toBe(
+      "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261211_F_0000.csv.zip"
+    );
+    // Mon 09:00 IST -> Friday; Mon 16:00 IST -> Monday
+    expect(getDefaultBhavcopyDate(new Date("2026-12-14T03:30:00Z"))).toBe("2026-12-11");
+    expect(getDefaultBhavcopyDate(new Date("2026-12-14T10:30:00Z"))).toBe("2026-12-14");
+
+    const sampleCsv = [
+      "TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,XpryDt,FininstrmActlXpryDt,StrkPric,OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric,UndrlygPric,SttlmPric,OpnIntrst,ChngInOpnIntrst,TtlTradgVol,TtlTrfVal,TtlNbOfTxsExctd,SsnId,NewBrdLotQty,Rmks",
+      "2026-12-11,2026-12-11,CM,NSE,STK,19078,IN0020200104,SGBJUN28,GB,,,,,2.5%GOLDBONDS,12519.99,12689.99,12401.10,12689.99,12689.99,12811.39,,12689.99,,,194,2426899,41,F1,1,",
+      "2026-12-11,2026-12-11,CM,NSE,STK,2885,INE002A01018,RELIANCE,EQ,,,,,\"RELIANCE, LTD\",1274.00,1291.00,1269.00,1284.70,1284.70,1278.80,,1284.70,,,13572546,17411160955,285103,F1,1,",
+      "2026-12-11,2026-12-11,CM,NSE,STK,11536,INE467B01029,TCS,EQ,,,,,TATA CONSULTANCY,2661.60,2692.90,2634.90,2646.60,2646.60,2670.10,,2646.58,,,2690706,7135209580,127637,F1,1,",
+      "2026-12-11,2026-12-11,CM,NSE,STK,9999,INE999A01011,NOTINWL,EQ,,,,,OTHER STOCK,100.00,102.00,99.00,101.00,101.00,100.00,,101.00,,,1000,101000,10,F1,1,",
+    ].join("\n");
+
+    // Build minimal single-file deflated ZIP buffer
+    const nameBuf = Buffer.from("bhavcopy.csv", "utf-8");
+    const rawBuf = Buffer.from(sampleCsv, "utf-8");
+    const compBuf = deflateRawSync(rawBuf);
+    const localHdr = Buffer.alloc(30 + nameBuf.length);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4);
+    localHdr.writeUInt16LE(8, 8); // Deflate
+    localHdr.writeUInt32LE(compBuf.length, 18);
+    localHdr.writeUInt32LE(rawBuf.length, 22);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(localHdr, 30);
+
+    const cdHdr = Buffer.alloc(46 + nameBuf.length);
+    cdHdr.writeUInt32LE(0x02014b50, 0);
+    cdHdr.writeUInt16LE(20, 4);
+    cdHdr.writeUInt16LE(20, 6);
+    cdHdr.writeUInt16LE(8, 10);
+    cdHdr.writeUInt32LE(compBuf.length, 20);
+    cdHdr.writeUInt32LE(rawBuf.length, 24);
+    cdHdr.writeUInt16LE(nameBuf.length, 28);
+    cdHdr.writeUInt32LE(0, 42);
+    nameBuf.copy(cdHdr, 46);
+
+    const cdOffset = localHdr.length + compBuf.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHdr.length, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    const zipBuf = Buffer.concat([localHdr, compBuf, cdHdr, eocd]);
+    const extracted = extractFirstCsvFromZip(zipBuf);
+    expect(extracted).toBe(sampleCsv);
+
+    const parsed = parseNseBhavcopyCsv(extracted, new Set(["RELIANCE.NS", "TCS.NS"]));
+    expect(parsed.length).toBe(2);
+    expect(parsed[0].symbol).toBe("RELIANCE.NS");
+    expect(parsed[0].close).toBe(1284.7);
+    expect(parsed[0].prevClose).toBe(1278.8);
+    expect(parsed[1].symbol).toBe("TCS.NS");
+    expect(parsed[1].volume).toBe(2690706);
+
+    const tmp = mkdtempSync(join(tmpdir(), "agy-swing-bhav-"));
+    try {
+      const db = new DuckDBClient(join(tmp, "test.duckdb"));
+      db.initSchema();
+      upsertOhlcvRows(db, [
+        { date: "2026-12-10", symbol: "RELIANCE.NS", open: 1270, high: 1280, low: 1265, close: 1278.8, volume: 1000000 },
+        // Simulate a 1:5 split for TCS.NS where DB holds pre-split 13350 vs Bhavcopy PrvsClsgPric 2670.10
+        { date: "2026-12-10", symbol: "TCS.NS", open: 13300, high: 13400, low: 13200, close: 13350, volume: 500000 },
+      ]);
+      const mismatches = detectCorporateActionMismatches(db, parsed);
+      expect(mismatches).toEqual(["TCS.NS"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("watcher sends Telegram BUY/SELL/STOP phone brief on IP mismatch and confirmation request on IP match", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-swing-ipwatch-"));
+    try {
+      const dbPath = join(tmp, "test.duckdb");
+      const alertsPath = join(tmp, "alerts.json");
+      const pricesPath = join(tmp, "prices.json");
+
+      const db = new DuckDBClient(dbPath);
+      db.initSchema();
+      db.execute(
+        "INSERT INTO trade_log VALUES " +
+          "('T-ITC', 'ITC.NS', 'BUY', 5, 420, 405, 460, 'OPEN', 'test', TIMESTAMP '2026-12-07 10:00:00')"
+      );
+
+      upsertAlert({
+        symbol: "RELIANCE",
+        condition: "ABOVE",
+        price: 1340,
+        stopLoss: 1280,
+        target: 1510,
+        alertsPath,
+      });
+
+      writeFileSync(
+        pricesPath,
+        JSON.stringify({ "ITC.NS": 400, "RELIANCE.NS": 1345 }),
+        "utf-8"
+      );
+
+      const mismatchMsgs: string[] = [];
+      const mismatchRes = await runCycle({
+        alertsPath,
+        dbPath,
+        pricesJsonPath: pricesPath,
+        dryRun: false,
+        agyBin: "/nonexistent/should-not-run-on-mismatch",
+        asOfDate: "2026-12-08",
+        verifyIpFn: async () => ({
+          ok: false,
+          status: "MISMATCH",
+          current_ip: "152.57.137.44",
+          expected_ip: "49.200.31.58",
+        }),
+        notifyFn: async (text: string) => {
+          mismatchMsgs.push(text);
+          return { sent: true, statusCode: 200 };
+        },
+      });
+
+      expect(mismatchRes.triggered.length).toBe(1);
+      expect(mismatchRes.triggered[0].action_mode).toBe("PHONE_TELEGRAM_BRIEF");
+      expect(mismatchMsgs.length).toBe(2);
+      expect(mismatchMsgs[0]).toContain("STATIC IP MISMATCH");
+      expect(mismatchMsgs[0]).toContain("BUY RELIANCE.NS");
+      expect(mismatchMsgs[0]).toContain("Qty: *1* CNC");
+      expect(mismatchMsgs[0]).toContain("49.200.31.58");
+      expect(mismatchMsgs[1]).toContain("SELL / STOP ITC.NS");
+
+      // Now test matching static IP -> triggers confirmation-required flow
+      upsertAlert({
+        symbol: "TCS",
+        condition: "ABOVE",
+        price: 2650,
+        stopLoss: 2580,
+        target: 2850,
+        alertsPath,
+      });
+      writeFileSync(
+        pricesPath,
+        JSON.stringify({ "ITC.NS": 425, "TCS.NS": 2660 }),
+        "utf-8"
+      );
+
+      const matchMsgs: string[] = [];
+      const matchRes = await runCycle({
+        alertsPath,
+        dbPath,
+        pricesJsonPath: pricesPath,
+        dryRun: true,
+        asOfDate: "2026-12-08",
+        verifyIpFn: async () => ({
+          ok: true,
+          status: "MATCH",
+          current_ip: "49.200.31.58",
+          expected_ip: "49.200.31.58",
+        }),
+        notifyFn: async (text: string) => {
+          matchMsgs.push(text);
+          return { sent: true, statusCode: 200 };
+        },
+      });
+
+      expect(matchRes.triggered.length).toBe(1);
+      expect(matchRes.triggered[0].symbol).toBe("TCS.NS");
+      expect(matchRes.triggered[0].action_mode).toBe("CONFIRMATION_REQUIRED");
+      expect(matchMsgs.length).toBe(1);
+      expect(matchMsgs[0]).toContain("CONFIRMATION REQUIRED");
+      expect(matchMsgs[0]).toContain("49.200.31.58");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Telegram bot handles /holdings, /logtrade, /closetrade, /watch, /alerts, /size, /scan, /ip, /status", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-swing-tgbot-"));
+    try {
+      const dbPath = join(tmp, "test.duckdb");
+      const alertsPath = join(tmp, "alerts.json");
+      const watchlistPath = join(tmp, "watchlist.json");
+      const snapshotPath = join(tmp, "kite_snapshot.json");
+      const journalPath = join(tmp, "journal.yaml");
+
+      const db = new DuckDBClient(dbPath);
+      db.initSchema();
+      upsertOhlcvRows(db, makeBreakoutCandles("SBIN.NS", 60, 480));
+      writeFileSync(watchlistPath, JSON.stringify({ symbols: ["SBIN.NS"] }), "utf-8");
+      writeFileSync(
+        snapshotPath,
+        JSON.stringify({
+          synced_at: "2026-12-14T20:00:00+05:30",
+          available_cash_inr: 3200,
+          holdings: [{ symbol: "ITC.NS", qty: 4, avg_cost: 410 }],
+        }),
+        "utf-8"
+      );
+
+      const deps = {
+        dbPath,
+        alertsPath,
+        watchlistPath,
+        kiteSnapshotPath: snapshotPath,
+        journalPath,
+        asOfDate: "2026-12-14",
+        fetchLtpFn: async () => ({ "SBIN.NS": 510, "ITC.NS": 425 }),
+        verifyIpFn: async () => ({
+          ok: false,
+          status: "MISMATCH" as const,
+          current_ip: "152.57.137.44",
+          expected_ip: "49.200.31.58",
+        }),
+      };
+
+      const logOut = await handleTelegramCommand("/logtrade BUY SBIN 5 500 480 550", deps);
+      expect(logOut).toContain("Open Trade Logged");
+      expect(logOut).toContain("SBIN.NS");
+
+      const holdingsOut = await handleTelegramCommand("/holdings@agy_bot", deps);
+      expect(holdingsOut).toContain("Open Swing Slots: <b>1/2</b>");
+      expect(holdingsOut).toContain("SBIN.NS");
+      expect(holdingsOut).toContain("+₹50.00");
+      expect(holdingsOut).toContain("Available Cash: <b>₹3200.00</b>");
+      expect(holdingsOut).toContain("ITC.NS");
+
+      const watchOut = await handleTelegramCommand("/watch RELIANCE ABOVE 1340 1280 1510", deps);
+      expect(watchOut).toContain("Alert Activated");
+      const alertsOut = await handleTelegramCommand("/alerts", deps);
+      expect(alertsOut).toContain("RELIANCE.NS");
+      const unwatchOut = await handleTelegramCommand("/unwatch RELIANCE", deps);
+      expect(unwatchOut).toContain("Deactivated <b>1</b>");
+
+      const sizeOut = await handleTelegramCommand("/size TCS 2650 2580 2850", deps);
+      expect(sizeOut).toContain("Position Rejected");
+
+      const scanOut = await handleTelegramCommand("/scan", deps);
+      expect(scanOut).toContain("Swing EOD Scan");
+
+      const ipOut = await handleTelegramCommand("/ip", deps);
+      expect(ipOut).toContain("MISMATCH");
+      expect(ipOut).toContain("49.200.31.58");
+
+      const statusOut = await handleTelegramCommand("/status", deps);
+      expect(statusOut).toContain("Open Trades: 1/2");
+
+      const closeOut = await handleTelegramCommand("/closetrade SBIN 550", deps);
+      expect(closeOut).toContain("Trade Closed");
+      expect(closeOut).toContain("+₹250.00");
+      expect(closeOut).toContain("+2.50R");
+
+      const helpOut = await handleTelegramCommand("/help", deps);
+      expect(helpOut).toContain("/holdings");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("device benchmark produces department scores and persists scorecard JSON", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "agy-swing-bench-"));
+    try {
+      const dbPath = join(tmp, "test.duckdb");
+      const watchlistPath = join(tmp, "watchlist.json");
+      const outPath = join(tmp, "device_benchmark.json");
+
+      const db = new DuckDBClient(dbPath);
+      db.initSchema();
+      upsertOhlcvRows(db, makeBreakoutCandles("SBIN.NS", 60, 480));
+      writeFileSync(watchlistPath, JSON.stringify({ symbols: ["SBIN.NS"] }), "utf-8");
+
+      const report = runDeviceBenchmark({
+        dbPath,
+        watchlistPath,
+        outputPath: outPath,
+        quick: true,
+        save: true,
+      });
+
+      expect(existsSync(outPath)).toBe(true);
+      expect(report.departments.length).toBe(5);
+      expect(report.overall_score).toBeGreaterThanOrEqual(0);
+      expect(report.overall_score).toBeLessThanOrEqual(100);
+      for (const dept of report.departments) {
+        expect(dept.score).toBeGreaterThanOrEqual(0);
+        expect(dept.score).toBeLessThanOrEqual(100);
+        expect(dept.elapsed_ms).toBeGreaterThan(0);
+      }
+      expect(report.telemetry.cpu_cores).toBeGreaterThanOrEqual(1);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

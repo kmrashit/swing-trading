@@ -25,5 +25,18 @@ module.exports = {
       merge_logs: true,
       time: true,
     },
+    {
+      name: "agy-tg",
+      script: "/home/ashit/.bun/bin/bun",
+      args: "run scripts/telegram_bot.ts",
+      cwd: "/home/ashit/projects/agy-swing",
+      autorestart: true,
+      max_restarts: 10,
+      restart_delay: 5000,
+      out_file: "/home/ashit/projects/agy-swing/logs/tg-out.log",
+      error_file: "/home/ashit/projects/agy-swing/logs/tg-err.log",
+      merge_logs: true,
+      time: true,
+    },
   ],
 };

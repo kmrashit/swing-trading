@@ -7,11 +7,17 @@ export interface HttpResponse {
   text: string;
 }
 
+export interface HttpBufferResponse {
+  ok: boolean;
+  status: number;
+  buffer: Buffer;
+}
+
 /**
- * IPv4-forced HTTP/HTTPS request helper using node:http/node:https (family: 4).
+ * IPv4-forced HTTP/HTTPS request helper returning raw Buffer using node:http/node:https (family: 4).
  * Required on Android/Termux Ubuntu chroot where dual-stack fetch() hangs on IPv6.
  */
-export function httpRequest(
+export function httpRequestBuffer(
   url: string,
   options?: {
     method?: "GET" | "POST";
@@ -19,7 +25,7 @@ export function httpRequest(
     body?: string;
     timeoutMs?: number;
   }
-): Promise<HttpResponse> {
+): Promise<HttpBufferResponse> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const mod = parsed.protocol === "http:" ? http : https;
@@ -44,11 +50,10 @@ export function httpRequest(
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           const status = res.statusCode ?? 0;
-          const text = Buffer.concat(chunks).toString("utf-8");
           resolve({
             ok: status >= 200 && status < 300,
             status,
-            text,
+            buffer: Buffer.concat(chunks),
           });
         });
       }
@@ -64,6 +69,26 @@ export function httpRequest(
     }
     req.end();
   });
+}
+
+/**
+ * IPv4-forced HTTP/HTTPS request helper returning UTF-8 text.
+ */
+export async function httpRequest(
+  url: string,
+  options?: {
+    method?: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  }
+): Promise<HttpResponse> {
+  const resp = await httpRequestBuffer(url, options);
+  return {
+    ok: resp.ok,
+    status: resp.status,
+    text: resp.buffer.toString("utf-8"),
+  };
 }
 
 const YAHOO_HOSTS = [

@@ -8,6 +8,8 @@ export const DEFAULT_DB_PATH = resolve(DATA_DIR, "swing_market.duckdb");
 export const DEFAULT_ALERTS_PATH = resolve(DATA_DIR, "alerts.json");
 export const DEFAULT_WATCHLIST_PATH = resolve(DATA_DIR, "watchlist.json");
 export const DEFAULT_JOURNAL_PATH = resolve(MEMORY_DIR, "journal.yaml");
+export const DEFAULT_KITE_SNAPSHOT_PATH = resolve(DATA_DIR, "kite_snapshot.json");
+export const DEFAULT_BENCHMARK_PATH = resolve(DATA_DIR, "device_benchmark.json");
 export const SCHEMA_PATH = resolve(DATA_DIR, "schema.sql");
 
 export const TOTAL_CAPITAL_INR = 5000.0;
