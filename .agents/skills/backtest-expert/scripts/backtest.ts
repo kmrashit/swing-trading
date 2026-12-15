@@ -1,5 +1,9 @@
 import { parseArgs } from "node:util";
 import {
+  calculateZerodhaCncBuyCharges,
+  calculateZerodhaCncSellCharges,
+} from "../../../../scripts/charges.ts";
+import {
   DEFAULT_DB_PATH,
   MAX_HOLD_DAYS,
   MAX_OPEN_POSITIONS,
@@ -18,6 +22,7 @@ interface OpenPosition {
   target: number;
   qty: number;
   risk_inr: number;
+  buy_charges_inr: number;
   days_held: number;
 }
 
@@ -28,6 +33,8 @@ export interface ClosedBacktestTrade {
   qty: number;
   entry_price: number;
   exit_price: number;
+  gross_pnl_inr: number;
+  charges_inr: number;
   pnl_inr: number;
   r_multiple: number;
   days_held: number;
@@ -37,6 +44,8 @@ export interface ClosedBacktestTrade {
 export interface BacktestSummary {
   starting_capital_inr: number;
   ending_equity_inr: number;
+  gross_pnl_inr: number;
+  total_charges_inr: number;
   total_pnl_inr: number;
   total_trades: number;
   wins: number;
@@ -113,9 +122,12 @@ export function runBacktest(params: {
 
       if (exitPrice !== null && exitReason !== null) {
         const proceeds = pos.qty * exitPrice;
-        const pnl = (exitPrice - pos.entry_price) * pos.qty;
-        cash += proceeds;
-        const rMult = pos.risk_inr > 0 ? pnl / pos.risk_inr : 0;
+        const sellCharges = calculateZerodhaCncSellCharges(proceeds).total_inr;
+        const totalCharges = round2(pos.buy_charges_inr + sellCharges);
+        const grossPnl = (exitPrice - pos.entry_price) * pos.qty;
+        const netPnl = grossPnl - totalCharges;
+        cash += proceeds - sellCharges;
+        const rMult = pos.risk_inr > 0 ? netPnl / pos.risk_inr : 0;
         closedTrades.push({
           symbol: pos.symbol,
           entry_date: pos.entry_date,
@@ -123,7 +135,9 @@ export function runBacktest(params: {
           qty: pos.qty,
           entry_price: round2(pos.entry_price),
           exit_price: round2(exitPrice),
-          pnl_inr: round2(pnl),
+          gross_pnl_inr: round2(grossPnl),
+          charges_inr: totalCharges,
+          pnl_inr: round2(netPnl),
           r_multiple: round2(rMult),
           days_held: pos.days_held,
           exit_reason: exitReason,
@@ -172,8 +186,9 @@ export function runBacktest(params: {
       for (const candidate of dailyCandidates) {
         if (openPositions.length >= MAX_OPEN_POSITIONS) break;
         const cost = candidate.qty * candidate.close;
-        if (cost > cash) continue;
-        cash -= cost;
+        const buyCharges = calculateZerodhaCncBuyCharges(cost).total_inr;
+        if (cost + buyCharges > cash) continue;
+        cash -= cost + buyCharges;
         openPositions.push({
           symbol: candidate.symbol,
           entry_date: currentDate,
@@ -182,6 +197,7 @@ export function runBacktest(params: {
           target: candidate.suggested_target,
           qty: candidate.qty,
           risk_inr: candidate.max_risk_inr,
+          buy_charges_inr: buyCharges,
           days_held: 0,
         });
       }
@@ -204,6 +220,8 @@ export function runBacktest(params: {
   }
 
   const wins = closedTrades.filter((t) => t.pnl_inr > 0).length;
+  const grossPnl = closedTrades.reduce((acc, t) => acc + t.gross_pnl_inr, 0);
+  const totalCharges = closedTrades.reduce((acc, t) => acc + t.charges_inr, 0);
   const totalPnl = closedTrades.reduce((acc, t) => acc + t.pnl_inr, 0);
   const avgR = closedTrades.length
     ? closedTrades.reduce((acc, t) => acc + t.r_multiple, 0) / closedTrades.length
@@ -212,6 +230,8 @@ export function runBacktest(params: {
   return {
     starting_capital_inr: TOTAL_CAPITAL_INR,
     ending_equity_inr: round2(equityCurve[equityCurve.length - 1]),
+    gross_pnl_inr: round2(grossPnl),
+    total_charges_inr: round2(totalCharges),
     total_pnl_inr: round2(totalPnl),
     total_trades: closedTrades.length,
     wins,

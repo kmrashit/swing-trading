@@ -4,6 +4,7 @@ import { verifyStaticIp, type StaticIpCheckResult } from "./check_ip.ts";
 import {
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
+  DEFAULT_SANDBOX_PATH,
   getIstParts,
   loadEnvFile,
   mapWithConcurrency,
@@ -19,6 +20,11 @@ import {
 import { fetchYahooChartJson, httpRequest } from "./http.ts";
 import { loadAlerts, saveAlerts, type AlertRule } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
+import {
+  evaluateSandboxExits,
+  loadSandboxPortfolio,
+  openSandboxPosition,
+} from "./sandbox.ts";
 import { calculatePositionSize } from "./sizing.ts";
 
 export function isNseMarketHours(now: Date = new Date()): boolean {
@@ -166,6 +172,8 @@ function buildIpMismatchAlertMessage(params: {
 export async function runCycle(options?: {
   alertsPath?: string;
   dbPath?: string;
+  sandboxPath?: string;
+  sandboxEnabled?: boolean;
   pricesJsonPath?: string;
   dryRun?: boolean;
   agyBin?: string;
@@ -185,10 +193,18 @@ export async function runCycle(options?: {
   }>;
   hold_decisions: HoldGuardDecision[];
   ip_check?: StaticIpCheckResult;
+  sandbox_opened?: number;
+  sandbox_closed?: number;
 }> {
   loadEnvFile();
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const dbPath = options?.dbPath ?? DEFAULT_DB_PATH;
+  const sandboxPath = options?.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+  const sandboxEnvOn = (process.env.SANDBOX_MODE ?? "true").trim().toLowerCase() !== "false";
+  const usingLiveDb = !options?.dbPath || options.dbPath === DEFAULT_DB_PATH;
+  const sandboxActive =
+    options?.sandboxEnabled ??
+    (options?.sandboxPath !== undefined || (!options?.dryRun && sandboxEnvOn && usingLiveDb));
   const alerts = loadAlerts(alertsPath);
   const activeAlerts = alerts.filter((a) => a.status === "ACTIVE");
   const notifyFn = options?.notifyFn ?? sendTelegramMessage;
@@ -197,11 +213,15 @@ export async function runCycle(options?: {
   db.initSchema();
   const openTrades = fetchOpenTrades(db);
   const openTradeMap = new Map<string, OpenTradeRecord>(openTrades.map((t) => [t.symbol, t]));
+  const sandboxOpenSyms = sandboxActive
+    ? loadSandboxPortfolio(sandboxPath).open_positions.map((p) => p.symbol)
+    : [];
 
   const symbols = Array.from(
     new Set([
       ...activeAlerts.map((a) => normalizeNseSymbol(a.symbol)),
       ...openTrades.map((t) => t.symbol),
+      ...sandboxOpenSyms,
     ])
   );
   if (symbols.length === 0) {
@@ -317,7 +337,8 @@ export async function runCycle(options?: {
     }
 
     let agyOutput = "";
-    if (!options?.dryRun) {
+    const skipHeavyAgyForSandboxOnly = sandboxEnvOn && openTrades.length === 0;
+    if (!options?.dryRun && !skipHeavyAgyForSandboxOnly) {
       const agyBin = options?.agyBin ?? process.env.AGY_BIN ?? "agy";
       const proc = Bun.spawnSync([agyBin, "-p", prompt], {
         stdout: "pipe",
@@ -382,7 +403,58 @@ export async function runCycle(options?: {
     saveAlerts(alerts, alertsPath);
   }
 
-  return { triggered, hold_decisions: holdDecisions, ip_check: ipCheck };
+  let sandboxOpened = 0;
+  let sandboxClosed = 0;
+  if (sandboxActive) {
+    const exitRes = evaluateSandboxExits({
+      ltpMap,
+      asOfDate: options?.asOfDate,
+      sandboxPath,
+    });
+    sandboxClosed = exitRes.closed_trades.length;
+
+    const openedList = [];
+    for (const { alert, sym, ltp } of actionableAlerts) {
+      if (alert.condition !== "ABOVE" || !alert.stop_loss || !alert.target) continue;
+      const openRes = openSandboxPosition({
+        symbol: sym,
+        entryPrice: ltp,
+        stopLoss: alert.stop_loss,
+        target: alert.target,
+        entryDate: options?.asOfDate,
+        notes: alert.notes || "Watcher alert",
+        ltpMap,
+        sandboxPath,
+      });
+      if (openRes.opened && openRes.position) {
+        openedList.push(openRes.position);
+        sandboxOpened += 1;
+      }
+    }
+
+    if (!options?.skipNotify && (exitRes.closed_trades.length > 0 || openedList.length > 0)) {
+      const sbxLines = ["🧪 *SANDBOX PAPER TRADE UPDATE*"];
+      for (const t of exitRes.closed_trades) {
+        sbxLines.push(
+          `• CLOSED *${t.symbol}* @ ₹${t.exit_price.toFixed(2)} | Net ${t.net_pnl_inr >= 0 ? "+" : "-"}₹${Math.abs(t.net_pnl_inr).toFixed(2)} (fees ₹${t.charges_inr.toFixed(2)}) [${t.exit_reason}]`
+        );
+      }
+      for (const p of openedList) {
+        sbxLines.push(
+          `• OPENED *${p.symbol}* ${p.qty} CNC @ ₹${p.entry_price.toFixed(2)} | SL ₹${p.stop_loss.toFixed(2)} | Tgt ₹${p.target.toFixed(2)}`
+        );
+      }
+      await notifyFn(sbxLines.join("\n"), { parseMode: "Markdown" });
+    }
+  }
+
+  return {
+    triggered,
+    hold_decisions: holdDecisions,
+    ip_check: ipCheck,
+    sandbox_opened: sandboxOpened,
+    sandbox_closed: sandboxClosed,
+  };
 }
 
 if (import.meta.main) {

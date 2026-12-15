@@ -1,7 +1,16 @@
-import { readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { inflateRawSync } from "node:zlib";
 import {
+  DEFAULT_BHAVCOPY_DIR,
   DEFAULT_DB_PATH,
   DEFAULT_WATCHLIST_PATH,
   getIstParts,
@@ -224,24 +233,204 @@ export function parseNseBhavcopyCsv(
 
 /**
  * Downloads and parses NSE UDiFF CM Bhavcopy for a given YYYY-MM-DD date.
+ * Checks local bhavcopyDir cache first and saves downloaded zips for offline backfill.
  * Returns null if NSE returns HTTP 404 (holiday or not yet published).
  */
 export async function fetchNseBhavcopyCandles(
   dateStr: string,
   allowedSymbols?: Set<string>,
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  bhavcopyDir: string | null = DEFAULT_BHAVCOPY_DIR
 ): Promise<BhavcopyCandle[] | null> {
-  const url = buildNseBhavcopyUrl(dateStr);
-  const resp = await httpRequestBuffer(url, {
-    headers: NSE_HEADERS,
-    timeoutMs,
-  });
-  if (resp.status === 404) return null;
-  if (!resp.ok) {
-    throw new Error(`NSE Bhavcopy HTTP ${resp.status} for ${dateStr}`);
+  const cachePath = bhavcopyDir ? join(bhavcopyDir, `${dateStr}.csv.zip`) : null;
+  let zipBuf: Buffer | null = null;
+
+  if (cachePath && existsSync(cachePath)) {
+    zipBuf = readFileSync(cachePath);
+  } else {
+    const url = buildNseBhavcopyUrl(dateStr);
+    const resp = await httpRequestBuffer(url, {
+      headers: NSE_HEADERS,
+      timeoutMs,
+    });
+    if (resp.status === 404) return null;
+    if (!resp.ok) {
+      throw new Error(`NSE Bhavcopy HTTP ${resp.status} for ${dateStr}`);
+    }
+    zipBuf = resp.buffer;
+    if (cachePath && bhavcopyDir) {
+      mkdirSync(bhavcopyDir, { recursive: true });
+      writeFileSync(cachePath, zipBuf);
+    }
   }
-  const csvText = extractFirstCsvFromZip(resp.buffer);
+
+  const csvText = extractFirstCsvFromZip(zipBuf);
   return parseNseBhavcopyCsv(csvText, allowedSymbols);
+}
+
+/**
+ * Deletes cached Bhavcopy zip files older than retentionDays (default 730 = 2 years).
+ */
+export function pruneOldBhavcopyFiles(
+  bhavcopyDir: string = DEFAULT_BHAVCOPY_DIR,
+  retentionDays = 730,
+  now: Date = new Date()
+): string[] {
+  if (!existsSync(bhavcopyDir)) return [];
+  const istToday = new Date(`${getIstParts(now).date}T00:00:00Z`);
+  istToday.setUTCDate(istToday.getUTCDate() - retentionDays);
+  const cutoffDate = istToday.toISOString().slice(0, 10);
+
+  const removed: string[] = [];
+  for (const name of readdirSync(bhavcopyDir)) {
+    const m = name.match(/^(\d{4}-\d{2}-\d{2})\.csv\.zip$/);
+    if (!m) continue;
+    if (m[1] < cutoffDate) {
+      unlinkSync(join(bhavcopyDir, name));
+      removed.push(name);
+    }
+  }
+  return removed.sort();
+}
+
+/**
+ * Adjusts historical unadjusted Bhavcopy bars for splits/bonuses using PrvsClsgPric.
+ */
+export function adjustBhavcopySeriesForSplits(series: BhavcopyCandle[]): BhavcopyCandle[] {
+  if (series.length <= 1) return series;
+  const sorted = [...series]
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((c) => ({ ...c }));
+
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const curr = sorted[i];
+    if (curr.prevClose <= 0 || prev.close <= 0) continue;
+    const relDiff = Math.abs(curr.prevClose - prev.close) / prev.close;
+    if (relDiff > 0.02) {
+      const factor = curr.prevClose / prev.close;
+      for (let j = 0; j < i; j++) {
+        sorted[j].open = round4(sorted[j].open * factor);
+        sorted[j].high = round4(sorted[j].high * factor);
+        sorted[j].low = round4(sorted[j].low * factor);
+        sorted[j].close = round4(sorted[j].close * factor);
+        if (sorted[j].prevClose > 0) {
+          sorted[j].prevClose = round4(sorted[j].prevClose * factor);
+        }
+        if (factor > 0) {
+          sorted[j].volume = Math.max(0, Math.round(sorted[j].volume / factor));
+        }
+      }
+    }
+  }
+  return sorted;
+}
+
+/**
+ * Backfills watchlist symbols offline from local cached Bhavcopy zips (applying split adjustments).
+ */
+export function backfillFromLocalBhavcopy(
+  db: DuckDBClient,
+  symbols: string[],
+  bhavcopyDir: string = DEFAULT_BHAVCOPY_DIR
+): { rows_upserted: number; symbols_filled: Record<string, number>; dates_used: number } {
+  if (!existsSync(bhavcopyDir) || symbols.length === 0) {
+    return { rows_upserted: 0, symbols_filled: {}, dates_used: 0 };
+  }
+  const files = readdirSync(bhavcopyDir)
+    .filter((f) => /^\d{4}-\d{2}-\d{2}\.csv\.zip$/.test(f))
+    .sort();
+  if (files.length === 0) {
+    return { rows_upserted: 0, symbols_filled: {}, dates_used: 0 };
+  }
+
+  const symbolSet = new Set(symbols.map(normalizeNseSymbol));
+  const bySymbol = new Map<string, BhavcopyCandle[]>();
+  for (const file of files) {
+    const csvText = extractFirstCsvFromZip(readFileSync(join(bhavcopyDir, file)));
+    const parsed = parseNseBhavcopyCsv(csvText, symbolSet);
+    for (const row of parsed) {
+      let arr = bySymbol.get(row.symbol);
+      if (!arr) {
+        arr = [];
+        bySymbol.set(row.symbol, arr);
+      }
+      arr.push(row);
+    }
+  }
+
+  const allRows: OhlcvRow[] = [];
+  const symbolsFilled: Record<string, number> = {};
+  for (const [sym, series] of bySymbol.entries()) {
+    const adjusted = adjustBhavcopySeriesForSplits(series);
+    symbolsFilled[sym] = adjusted.length;
+    allRows.push(...adjusted);
+  }
+  const upserted = upsertOhlcvRows(db, allRows);
+  return { rows_upserted: upserted, symbols_filled: symbolsFilled, dates_used: files.length };
+}
+
+/**
+ * Downloads up to retentionDays (default 730 = 2 years) of NSE Bhavcopy zips into bhavcopyDir
+ * and prunes files older than retentionDays.
+ */
+export async function syncBhavcopyArchive(params?: {
+  bhavcopyDir?: string;
+  days?: number;
+  endDate?: string;
+  concurrency?: number;
+}): Promise<{
+  downloaded: number;
+  already_cached: number;
+  holidays_or_404: number;
+  pruned: string[];
+  errors: Record<string, string>;
+}> {
+  const bhavDir = params?.bhavcopyDir ?? DEFAULT_BHAVCOPY_DIR;
+  const days = params?.days ?? 730;
+  const endDate = params?.endDate ?? getDefaultBhavcopyDate();
+  const concurrency = Math.max(1, Math.min(4, params?.concurrency ?? 3));
+
+  mkdirSync(bhavDir, { recursive: true });
+  const weekdays = collectBhavcopyWeekdays(endDate, days);
+  let downloaded = 0;
+  let alreadyCached = 0;
+  let holidaysOr404 = 0;
+  const errors: Record<string, string> = {};
+
+  await mapWithConcurrency(weekdays, concurrency, async (dateStr) => {
+    const outPath = join(bhavDir, `${dateStr}.csv.zip`);
+    if (existsSync(outPath)) {
+      alreadyCached += 1;
+      return;
+    }
+    try {
+      const resp = await httpRequestBuffer(buildNseBhavcopyUrl(dateStr), {
+        headers: NSE_HEADERS,
+        timeoutMs: 15_000,
+      });
+      if (resp.status === 404) {
+        holidaysOr404 += 1;
+      } else if (!resp.ok) {
+        errors[dateStr] = `HTTP ${resp.status}`;
+      } else {
+        writeFileSync(outPath, resp.buffer);
+        downloaded += 1;
+      }
+    } catch (err) {
+      errors[dateStr] = String(err);
+    }
+    await Bun.sleep(100);
+  });
+
+  const pruned = pruneOldBhavcopyFiles(bhavDir, days);
+  return {
+    downloaded,
+    already_cached: alreadyCached,
+    holidays_or_404: holidaysOr404,
+    pruned,
+    errors,
+  };
 }
 
 /**
@@ -469,10 +658,12 @@ export async function ingestWatchlist(params?: {
   source?: IngestSource;
   date?: string;
   bhavcopyDays?: number;
+  bhavcopyDir?: string;
 }): Promise<{
   source_used: string;
   bhavcopy_dates: string[];
   split_repaired: string[];
+  pruned_bhavcopy_files: string[];
   ingested: Record<string, number>;
   errors: Record<string, string>;
   total_rows_upserted: number;
@@ -490,6 +681,7 @@ export async function ingestWatchlist(params?: {
   const concurrency = params?.concurrency ?? 4;
   const targetDate = params?.date ?? getDefaultBhavcopyDate();
   const bhavcopyDays = params?.bhavcopyDays ?? 0;
+  const bhavDir = params?.bhavcopyDir ?? DEFAULT_BHAVCOPY_DIR;
 
   const ingested: Record<string, number> = {};
   const errors: Record<string, string> = {};
@@ -513,19 +705,36 @@ export async function ingestWatchlist(params?: {
       source_used: "yahoo",
       bhavcopy_dates: [],
       split_repaired: [],
+      pruned_bhavcopy_files: [],
       ingested,
       errors,
       total_rows_upserted: totalUpserted,
     };
   }
 
-  // In auto mode, ensure new/incomplete symbols (or explicit --range runs) have split-adjusted baseline history
+  // In auto mode, seed missing/incomplete symbols from local Bhavcopy cache first, then Yahoo if still <50 bars
   const seededSet = new Set<string>();
   if (source === "auto") {
-    const counts = getSymbolCandleCounts(db, symbols);
-    const seedSymbols = explicitRange
+    let counts = getSymbolCandleCounts(db, symbols);
+    const incomplete = explicitRange
       ? symbols
       : symbols.filter((s) => (counts.get(s) ?? 0) < 50);
+
+    if (incomplete.length > 0 && !explicitRange) {
+      const cacheFill = backfillFromLocalBhavcopy(db, incomplete, bhavDir);
+      if (cacheFill.rows_upserted > 0) {
+        mergeCounts(cacheFill.symbols_filled);
+        totalUpserted += cacheFill.rows_upserted;
+        counts = getSymbolCandleCounts(db, symbols);
+        for (const s of incomplete) {
+          if ((counts.get(s) ?? 0) >= 50) seededSet.add(s);
+        }
+      }
+    }
+
+    const seedSymbols = explicitRange
+      ? symbols
+      : incomplete.filter((s) => (counts.get(s) ?? 0) < 50);
 
     if (seedSymbols.length > 0) {
       const seedRes = await fetchYahooBatch(seedSymbols, rangeStr, concurrency);
@@ -538,7 +747,7 @@ export async function ingestWatchlist(params?: {
     }
   }
 
-  // Fetch NSE UDiFF Bhavcopy (single day or multi-day window)
+  // Fetch NSE UDiFF Bhavcopy (single day or multi-day window) and save zips in data/bhavcopy/
   const candidateDates =
     bhavcopyDays > 0 ? collectBhavcopyWeekdays(targetDate, bhavcopyDays) : [targetDate];
   const repairRange = determineRepairBackfillRange(db, rangeStr);
@@ -546,7 +755,7 @@ export async function ingestWatchlist(params?: {
 
   for (const d of candidateDates) {
     try {
-      const dayRows = await fetchNseBhavcopyCandles(d, symbolSet);
+      const dayRows = await fetchNseBhavcopyCandles(d, symbolSet, 15_000, bhavDir);
       if (!dayRows || dayRows.length === 0) continue;
 
       bhavcopyDatesUsed.push(d);
@@ -568,6 +777,8 @@ export async function ingestWatchlist(params?: {
       errors[`bhavcopy:${d}`] = String(err);
     }
   }
+
+  const prunedFiles = pruneOldBhavcopyFiles(bhavDir, 730);
 
   if (bhavcopyDatesUsed.length > 0) {
     sourceUsed = seededSet.size > 0 ? "yahoo+nse_bhavcopy" : "nse_bhavcopy";
@@ -602,6 +813,7 @@ export async function ingestWatchlist(params?: {
     source_used: sourceUsed,
     bhavcopy_dates: bhavcopyDatesUsed,
     split_repaired: Array.from(splitRepairedSet).sort(),
+    pruned_bhavcopy_files: prunedFiles,
     ingested,
     errors,
     total_rows_upserted: totalUpserted,
@@ -617,6 +829,9 @@ if (import.meta.main) {
       source: { type: "string", default: "auto" },
       date: { type: "string" },
       "bhavcopy-days": { type: "string" },
+      "bhavcopy-dir": { type: "string", default: DEFAULT_BHAVCOPY_DIR },
+      "sync-bhavcopy-2y": { type: "boolean", default: false },
+      "from-bhavcopy-cache": { type: "boolean", default: false },
       csv: { type: "string" },
       concurrency: { type: "string", default: "8" },
       symbols: { type: "string" },
@@ -629,6 +844,22 @@ if (import.meta.main) {
     const rows = readCsvCandles(values.csv);
     const count = upsertOhlcvRows(db, rows);
     console.log(JSON.stringify({ source: values.csv, rows_upserted: count }, null, 2));
+  } else if (values["sync-bhavcopy-2y"]) {
+    const syncRes = await syncBhavcopyArchive({
+      bhavcopyDir: values["bhavcopy-dir"],
+      days: 730,
+      endDate: values.date,
+      concurrency: Math.min(4, Number(values.concurrency)),
+    });
+    console.log(JSON.stringify(syncRes, null, 2));
+  } else if (values["from-bhavcopy-cache"]) {
+    const db = new DuckDBClient(values.db);
+    db.initSchema();
+    const symbols = values.symbols
+      ? values.symbols.split(",").map((s) => s.trim()).filter(Boolean)
+      : loadWatchlist(values.watchlist);
+    const res = backfillFromLocalBhavcopy(db, symbols, values["bhavcopy-dir"]);
+    console.log(JSON.stringify(res, null, 2));
   } else {
     const src = values.source as IngestSource;
     if (!["auto", "bhavcopy", "yahoo"].includes(src)) {
@@ -648,6 +879,7 @@ if (import.meta.main) {
       source: src,
       date: values.date,
       bhavcopyDays: values["bhavcopy-days"] ? Number(values["bhavcopy-days"]) : undefined,
+      bhavcopyDir: values["bhavcopy-dir"],
     });
     console.log(JSON.stringify(summary, null, 2));
     if (summary.total_rows_upserted === 0 && Object.keys(summary.errors).length > 0) {

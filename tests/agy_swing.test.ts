@@ -4,23 +4,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
 
+import {
+  callGemini,
+  evaluateCandidatesWithAi,
+  loadAiShadowLog,
+} from "../scripts/ai_analyst.ts";
 import { runDeviceBenchmark } from "../scripts/benchmark.ts";
+import {
+  calculateZerodhaCncRoundTrip,
+  calculateZerodhaCncSellCharges,
+} from "../scripts/charges.ts";
 import { normalizeNseSymbol } from "../scripts/common.ts";
 import { DuckDBClient } from "../scripts/db.ts";
+import { runEodPipeline } from "../scripts/eod_pipeline.ts";
 import { runEodScan } from "../scripts/eod_scan.ts";
 import { countTradingDaysHeld, evaluateHoldGuard } from "../scripts/hold_guard.ts";
 import {
+  adjustBhavcopySeriesForSplits,
   buildNseBhavcopyUrl,
   detectCorporateActionMismatches,
   extractFirstCsvFromZip,
   getDefaultBhavcopyDate,
   loadWatchlist,
   parseNseBhavcopyCsv,
+  pruneOldBhavcopyFiles,
   upsertOhlcvRows,
   type OhlcvRow,
 } from "../scripts/ingest_eod.ts";
 import { loadAlerts, syncEodWatchAlerts, upsertAlert } from "../scripts/manage_alerts.ts";
 import { sendTelegramMessage } from "../scripts/notify.ts";
+import { runPreClosePipeline } from "../scripts/preclose_pipeline.ts";
+import {
+  closeSandboxPosition,
+  computeSandboxEquity,
+  openSandboxPosition,
+} from "../scripts/sandbox.ts";
 import { calculatePositionSize, countOpenPositions, formatCncTicket } from "../scripts/sizing.ts";
 import { handleTelegramCommand } from "../scripts/telegram_bot.ts";
 import { isAlertBreached, isNseMarketHours, runCycle } from "../scripts/watcher.ts";
@@ -543,6 +561,7 @@ describe("agy-swing Bun suite", () => {
         kiteSnapshotPath: snapshotPath,
         journalPath,
         asOfDate: "2026-12-14",
+        skipAi: true,
         fetchLtpFn: async () => ({ "SBIN.NS": 510, "ITC.NS": 425 }),
         verifyIpFn: async () => ({
           ok: false,
@@ -629,4 +648,322 @@ describe("agy-swing Bun suite", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("Zerodha CNC fee engine, Bhavcopy 2y prune/split adjust, sandbox compounding, and 15:05 pre-close", async () => {
+    const rt = calculateZerodhaCncRoundTrip(2500, 2500);
+    expect(rt.buy.total_inr).toBe(2.97);
+    expect(rt.sell.total_inr).toBe(21.47);
+    expect(rt.total_charges_inr).toBe(24.44);
+
+    // Micro-sell (< ₹500) DP fee waiver: ₹4.13 instead of ₹18.88
+    const microSell = calculateZerodhaCncSellCharges(400);
+    expect(microSell.dp_charge_inr).toBe(4.13);
+
+    // Offline split adjustment on Bhavcopy series using PrvsClsgPric
+    const adjusted = adjustBhavcopySeriesForSplits([
+      { date: "2026-12-09", symbol: "TST.NS", open: 990, high: 1010, low: 980, close: 1000, prevClose: 995, volume: 1000 },
+      { date: "2026-12-10", symbol: "TST.NS", open: 202, high: 210, low: 198, close: 205, prevClose: 200, volume: 5000 },
+    ]);
+    expect(adjusted[0].close).toBe(200);
+    expect(adjusted[0].volume).toBe(5000);
+
+    const tmp = mkdtempSync(join(tmpdir(), "agy-swing-sbx-"));
+    try {
+      // Bhavcopy 2-year retention prune test
+      const bhavDir = join(tmp, "bhav");
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(bhavDir, { recursive: true });
+      writeFileSync(join(bhavDir, "2024-01-01.csv.zip"), "old");
+      writeFileSync(join(bhavDir, "2026-12-11.csv.zip"), "recent");
+      const pruned = pruneOldBhavcopyFiles(bhavDir, 730, new Date("2026-12-15T00:00:00Z"));
+      expect(pruned).toEqual(["2024-01-01.csv.zip"]);
+      expect(existsSync(join(bhavDir, "2026-12-11.csv.zip"))).toBe(true);
+
+      // Sandbox compounding + fees + pre-close + Telegram /sandbox
+      const sandboxPath = join(tmp, "sandbox.json");
+      const dbPath = join(tmp, "test.duckdb");
+      const alertsPath = join(tmp, "alerts.json");
+      const db = new DuckDBClient(dbPath);
+      db.initSchema();
+      upsertOhlcvRows(db, makeBreakoutCandles("SBIN.NS", 60, 480));
+
+      const openRes = openSandboxPosition({
+        symbol: "SBIN.NS",
+        entryPrice: 500,
+        stopLoss: 480,
+        target: 550,
+        entryDate: "2026-12-08",
+        sandboxPath,
+      });
+      expect(openRes.opened).toBe(true);
+      expect(openRes.position?.qty).toBe(5);
+      expect(openRes.portfolio.cash_inr).toBe(2497.03); // 5000 - 2500 - 2.97
+
+      const closeRes = closeSandboxPosition({
+        symbol: "SBIN.NS",
+        exitPrice: 550,
+        exitReason: "TARGET_HIT",
+        exitDate: "2026-12-14",
+        daysHeld: 4,
+        sandboxPath,
+      });
+      expect(closeRes.closed).toBe(true);
+      expect(closeRes.trade?.gross_pnl_inr).toBe(250);
+      expect(closeRes.trade?.charges_inr).toBe(24.71);
+      expect(closeRes.trade?.net_pnl_inr).toBe(225.29); // 250 - (2.97 + 21.74)
+
+      const eqAfter = computeSandboxEquity(closeRes.portfolio);
+      expect(eqAfter.total_equity_inr).toBe(5225.29);
+      expect(eqAfter.compounding_max_risk_inr).toBe(104.51); // 2% of ₹5,225.29!
+
+      // Pre-close pipeline opens a breached ABOVE alert into sandbox
+      upsertAlert({
+        symbol: "SBIN.NS",
+        condition: "ABOVE",
+        price: 505,
+        stopLoss: 485,
+        target: 568,
+        alertsPath,
+      });
+      const preRes = await runPreClosePipeline({
+        dbPath,
+        alertsPath,
+        sandboxPath,
+        asOfDate: "2026-12-15",
+        sandboxEnabled: true,
+        skipNotify: true,
+        skipAi: true,
+        fetchLtpFn: async () => ({ "SBIN.NS": 508 }),
+      });
+      expect((preRes.sandbox_opened as unknown[]).length).toBe(1);
+
+      const sbxOut = await handleTelegramCommand("/sandbox", {
+        sandboxPath,
+        asOfDate: "2026-12-15",
+        fetchLtpFn: async () => ({ "SBIN.NS": 512 }),
+      });
+      expect(sbxOut).toContain("Sandbox Compounding Portfolio");
+      expect(sbxOut).toContain("SBIN.NS");
+
+      const sbxTradesOut = await handleTelegramCommand("/sandboxtrades", { sandboxPath });
+      expect(sbxTradesOut).toContain("TARGET_HIT");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AI analyst: header auth, fallback on 429, EOD filter + A/B shadow log, post-mortem, pre-close tie-breaker, and /explain /ask /ailog", async () => {
+    // 1. Verify callGemini uses x-goog-api-key header (never ?key= in URL) and handles 429 gracefully
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    const okCall = await callGemini({
+      prompt: "test",
+      apiKey: "secret-test-key",
+      jsonMode: true,
+      httpFn: async (url, opts) => {
+        capturedUrl = url;
+        capturedHeaders = opts?.headers ?? {};
+        return {
+          ok: true,
+          status: 200,
+          text: JSON.stringify({ candidates: [{ content: { parts: [{ text: "{\"ok\":true}" }] } }] }),
+        };
+      },
+    });
+    expect(okCall.ok).toBe(true);
+    expect(capturedUrl).not.toContain("secret-test-key");
+    expect(capturedHeaders["x-goog-api-key"]).toBe("secret-test-key");
+
+    const err429 = await callGemini({
+      prompt: "test",
+      apiKey: "secret-test-key",
+      httpFn: async () => ({ ok: false, status: 429, text: "rate limited" }),
+    });
+    expect(err429.ok).toBe(false);
+    expect(err429.error).toContain("429");
+
+    const tmp = mkdtempSync(join(tmpdir(), "agy-swing-ai-"));
+    try {
+      const dbPath = join(tmp, "test.duckdb");
+      const watchlistPath = join(tmp, "watchlist.json");
+      const alertsPath = join(tmp, "alerts.json");
+      const sandboxPath = join(tmp, "sandbox.json");
+      const shadowPath = join(tmp, "ai_shadow_log.json");
+      const journalPath = join(tmp, "journal.yaml");
+
+      const db = new DuckDBClient(dbPath);
+      db.initSchema();
+      upsertOhlcvRows(db, makeBreakoutCandles("SBIN.NS", 60, 480));
+      upsertOhlcvRows(db, makeBreakoutCandles("BANKINDIA.NS", 60, 150));
+      writeFileSync(watchlistPath, JSON.stringify({ symbols: ["SBIN.NS", "BANKINDIA.NS"] }), "utf-8");
+
+      // 2. Fallback check when Gemini fails
+      const candidates = runEodScan({ db, symbols: ["SBIN.NS", "BANKINDIA.NS"], topN: 2 });
+      expect(candidates.length).toBe(2);
+      const fallbackRes = await evaluateCandidatesWithAi({
+        candidates,
+        candlesBySymbol: new Map(),
+        openSymbols: [],
+        regime: "RISK_ON",
+        journalPath,
+        fetchNewsFn: async () => [],
+        geminiFn: async () => ({ ok: false, text: "", latency_ms: 10, model: "mock", error: "429" }),
+      });
+      expect(fallbackRes.used_ai).toBe(false);
+      expect(fallbackRes.evaluations.every((e) => e.decision === "APPROVE")).toBe(true);
+
+      // 3. EOD pipeline with AI filter: APPROVE SBIN.NS, SKIP BANKINDIA.NS -> only SBIN enters sandbox, both in shadow log
+      const eodMsgs: string[] = [];
+      const eodRes = await runEodPipeline({
+        dbPath,
+        watchlistPath,
+        alertsPath,
+        sandboxPath,
+        shadowPath,
+        journalPath,
+        skipIngest: true,
+        sandboxEnabled: true,
+        fetchNewsFn: async () => ["Sample NSE headline"],
+        notifyFn: async (text: string) => {
+          eodMsgs.push(text);
+          return { sent: true, statusCode: 200 };
+        },
+        geminiFn: async () => ({
+          ok: true,
+          latency_ms: 120,
+          model: "gemini-3.5-flash-lite",
+          text: JSON.stringify([
+            {
+              symbol: "SBIN.NS",
+              decision: "APPROVE",
+              confidence: 8,
+              risk_flags: [],
+              thesis: "Clean breakout close near high with strong PSU bank momentum.",
+            },
+            {
+              symbol: "BANKINDIA.NS",
+              decision: "SKIP",
+              confidence: 3,
+              risk_flags: ["sector_overlap_with_SBIN"],
+              thesis: "Avoid stacking two PSU banks simultaneously.",
+            },
+          ]),
+        }),
+      });
+
+      const sbxStats = eodRes.sandbox as { opened_today: number };
+      expect(sbxStats.opened_today).toBe(1);
+      expect(eodMsgs[0]).toContain("APPROVE");
+      expect(eodMsgs[0]).toContain("AI Trap/Overlap Skips");
+      expect(eodMsgs[0]).toContain("BANKINDIA.NS");
+
+      const shadow = loadAiShadowLog(shadowPath);
+      expect(shadow.entries.length).toBe(2);
+      expect(shadow.entries.find((e) => e.symbol === "SBIN.NS")?.decision).toBe("APPROVE");
+      expect(shadow.entries.find((e) => e.symbol === "BANKINDIA.NS")?.decision).toBe("SKIP");
+
+      // 4. Advance candles by 4 days hitting targets, run preclose + post-mortem check
+      const lastDate = shadow.entries[0].date;
+      const baseDt = new Date(`${lastDate}T00:00:00Z`);
+      const followRows: OhlcvRow[] = [];
+      for (let i = 1; i <= 5; i++) {
+        const d = new Date(baseDt.getTime());
+        d.setUTCDate(baseDt.getUTCDate() + i);
+        const dateStr = d.toISOString().slice(0, 10);
+        followRows.push(
+          { date: dateStr, symbol: "SBIN.NS", open: 550, high: 560, low: 545, close: 555, volume: 200_000 },
+          { date: dateStr, symbol: "BANKINDIA.NS", open: 160, high: 165, low: 158, close: 162, volume: 150_000 }
+        );
+      }
+      upsertOhlcvRows(db, followRows);
+
+      // Run EOD again to close shadow + sandbox trades and auto-generate post-mortem into journal.yaml
+      await runEodPipeline({
+        dbPath,
+        watchlistPath,
+        alertsPath,
+        sandboxPath,
+        shadowPath,
+        journalPath,
+        skipIngest: true,
+        sandboxEnabled: true,
+        skipNotify: true,
+        skipAi: true,
+      });
+      const journal = queryJournal({ event: "POSTMORTEM", journalPath });
+      expect(journal.length).toBeGreaterThanOrEqual(1);
+      expect(journal[0].symbol).toBe("SBIN.NS");
+
+      // 5. Pre-close AI tie-breaker
+      upsertAlert({
+        symbol: "BANKINDIA.NS",
+        condition: "ABOVE",
+        price: 160,
+        stopLoss: 154,
+        target: 180,
+        alertsPath,
+      });
+      const preMsgs: string[] = [];
+      const preRes = await runPreClosePipeline({
+        dbPath,
+        alertsPath,
+        watchlistPath,
+        sandboxPath,
+        journalPath,
+        asOfDate: "2026-11-05",
+        sandboxEnabled: true,
+        fetchLtpFn: async () => ({ "BANKINDIA.NS": 163 }),
+        notifyFn: async (text: string) => {
+          preMsgs.push(text);
+          return { sent: true, statusCode: 200 };
+        },
+        geminiFn: async () => ({
+          ok: true,
+          latency_ms: 95,
+          model: "gemini-3.5-flash-lite",
+          text: JSON.stringify([
+            {
+              symbol: "BANKINDIA.NS",
+              action_hint: "ENTER",
+              rationale: "Sustaining above 160 breakout level into 15:05 close.",
+            },
+          ]),
+        }),
+      });
+      expect((preRes.ai_tie_breaker as { used_ai: boolean }).used_ai).toBe(true);
+      expect(preMsgs[0]).toContain("ENTER:");
+
+      // 6. Telegram /explain, /ask, and /ailog
+      const botDeps = {
+        dbPath,
+        alertsPath,
+        watchlistPath,
+        sandboxPath,
+        shadowPath,
+        journalPath,
+        fetchLtpFn: async () => ({ "SBIN.NS": 555 }),
+        fetchNewsFn: async () => ["SBI credit growth remains steady"],
+        geminiFn: async () => ({
+          ok: true,
+          latency_ms: 85,
+          model: "gemini-3.5-flash-lite",
+          text: "SBIN.NS is above 20DMA and 50DMA with controlled ₹100 risk.",
+        }),
+      };
+      const explainOut = await handleTelegramCommand("/explain SBIN", botDeps);
+      expect(explainOut).toContain("AI Stock Breakdown");
+      expect(explainOut).toContain("SBIN.NS");
+
+      const askOut = await handleTelegramCommand("/ask should I enter SBIN today?", botDeps);
+      expect(askOut).toContain("Gemini Swing Analyst");
+      expect(askOut).toContain("controlled ₹100 risk");
+
+      const ailogOut = await handleTelegramCommand("/ailog", botDeps);
+      expect(ailogOut).toContain("AI A/B Shadow Scorecard");
+      expect(ailogOut).toContain("APPROVE:");
+      expect(ailogOut).toContain("SKIP (Shadow):");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

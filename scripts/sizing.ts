@@ -1,3 +1,4 @@
+import { calculateZerodhaCncRoundTrip } from "./charges.ts";
 import {
   MAX_OPEN_POSITIONS,
   MAX_RISK_INR,
@@ -21,6 +22,10 @@ export interface PositionSizingResult {
   risk_reward_ratio: number | null;
   position_value_inr: number;
   max_risk_inr: number;
+  estimated_charges_inr: number;
+  net_risk_inr: number;
+  net_reward_inr: number | null;
+  net_risk_reward_ratio: number | null;
   open_positions_count: number;
   available_cash_inr: number;
 }
@@ -34,6 +39,10 @@ export function formatCncTicket(result: PositionSizingResult): string {
   const targetStr = result.target !== null ? `₹${result.target.toFixed(2)}` : "N/A";
   const rrStr =
     result.risk_reward_ratio !== null ? `1 : ${result.risk_reward_ratio.toFixed(2)}` : "N/A";
+  const netRrStr =
+    result.net_risk_reward_ratio !== null
+      ? `1 : ${result.net_risk_reward_ratio.toFixed(2)}`
+      : "N/A";
 
   return [
     "### CNC Order & GTT Ticket (Read-Only Suggestion)",
@@ -41,8 +50,8 @@ export function formatCncTicket(result: PositionSizingResult): string {
     `- **Qty:** ${result.qty} shares`,
     `- **Limit Entry:** ₹${result.entry_price.toFixed(2)} (Est. Value: ₹${result.position_value_inr.toFixed(2)})`,
     `- **GTT Stop-Loss:** ₹${result.stop_loss.toFixed(2)}`,
-    `- **GTT Target:** ${targetStr} (R:R ${rrStr})`,
-    `- **Max ₹ Risk:** ₹${result.max_risk_inr.toFixed(2)} (Cap: ₹${MAX_RISK_INR.toFixed(2)})`,
+    `- **GTT Target:** ${targetStr} (Gross R:R ${rrStr} | Net R:R ${netRrStr})`,
+    `- **Max ₹ Risk:** ₹${result.max_risk_inr.toFixed(2)} (Cap: ₹${MAX_RISK_INR.toFixed(2)}) | Est. Zerodha Fees: ~₹${result.estimated_charges_inr.toFixed(2)}`,
   ].join("\n");
 }
 
@@ -91,6 +100,10 @@ export function calculatePositionSize(params: {
     risk_reward_ratio: rr !== null ? round2(rr) : null,
     position_value_inr: 0,
     max_risk_inr: 0,
+    estimated_charges_inr: 0,
+    net_risk_inr: 0,
+    net_reward_inr: null,
+    net_risk_reward_ratio: null,
     open_positions_count: openCount,
     available_cash_inr: round2(availableCash),
   });
@@ -141,10 +154,28 @@ export function calculatePositionSize(params: {
     return baseFail(reason, rr, riskPerShare, rewardPerShare);
   }
 
+  const posVal = round2(qty * entry);
+  const grossRisk = round2(qty * riskPerShare);
+  const rtAtTarget = calculateZerodhaCncRoundTrip(posVal, qty * (target ?? entry));
+  const rtAtStop = calculateZerodhaCncRoundTrip(posVal, qty * stop);
+  const netRisk = round2(grossRisk + rtAtStop.total_charges_inr);
+  const netReward =
+    rewardPerShare !== null ? round2(qty * rewardPerShare - rtAtTarget.total_charges_inr) : null;
+  const netRr = netReward !== null && netRisk > 0 ? round2(netReward / netRisk) : null;
+
+  if (netReward !== null && netReward <= 0) {
+    return baseFail(
+      `Expected gross profit ₹${(qty * (rewardPerShare ?? 0)).toFixed(2)} does not cover Zerodha CNC fees (~₹${rtAtTarget.total_charges_inr.toFixed(2)}).`,
+      rr,
+      riskPerShare,
+      rewardPerShare
+    );
+  }
+
   return {
     symbol: normSymbol,
     approved: true,
-    reason: "Approved within ₹5,000 capital, ₹100 max risk, and R:R bounds.",
+    reason: "Approved within capital, 2% max risk, R:R, and net-of-fee bounds.",
     qty,
     entry_price: round2(entry),
     stop_loss: round2(stop),
@@ -152,8 +183,12 @@ export function calculatePositionSize(params: {
     risk_per_share: round2(riskPerShare),
     reward_per_share: rewardPerShare !== null ? round2(rewardPerShare) : null,
     risk_reward_ratio: rr !== null ? round2(rr) : null,
-    position_value_inr: round2(qty * entry),
-    max_risk_inr: round2(qty * riskPerShare),
+    position_value_inr: posVal,
+    max_risk_inr: grossRisk,
+    estimated_charges_inr: rtAtTarget.total_charges_inr,
+    net_risk_inr: netRisk,
+    net_reward_inr: netReward,
+    net_risk_reward_ratio: netRr,
     open_positions_count: openCount,
     available_cash_inr: round2(availableCash),
   };

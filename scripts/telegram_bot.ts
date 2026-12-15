@@ -1,10 +1,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
+  answerTelegramAnalystQuery,
+  formatAiShadowSummaryHtml,
+  generateAndLogTradePostMortem,
+  type callGemini,
+  type fetchStockNewsHeadlines,
+} from "./ai_analyst.ts";
+import {
+  DEFAULT_AI_SHADOW_PATH,
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
   DEFAULT_KITE_SNAPSHOT_PATH,
+  DEFAULT_SANDBOX_PATH,
   DEFAULT_WATCHLIST_PATH,
   MAX_OPEN_POSITIONS,
   TOTAL_CAPITAL_INR,
@@ -16,11 +25,17 @@ import { verifyStaticIp, type StaticIpCheckResult } from "./check_ip.ts";
 import { DuckDBClient, loadCandlesBySymbol, sqlLiteral } from "./db.ts";
 import { runEodPipeline } from "./eod_pipeline.ts";
 import { runEodScan } from "./eod_scan.ts";
-import { evaluateHoldGuard, fetchOpenTrades } from "./hold_guard.ts";
+import { countTradingDaysHeld, evaluateHoldGuard, fetchOpenTrades } from "./hold_guard.ts";
 import { httpRequest } from "./http.ts";
 import { loadWatchlist } from "./ingest_eod.ts";
 import { loadAlerts, saveAlerts, upsertAlert } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
+import { runPreClosePipeline } from "./preclose_pipeline.ts";
+import {
+  formatSandboxSummaryHtml,
+  loadSandboxPortfolio,
+  resetSandboxPortfolio,
+} from "./sandbox.ts";
 import { calculatePositionSize, countOpenPositions } from "./sizing.ts";
 import { fetchLtpMap, isNseMarketHours } from "./watcher.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
@@ -48,12 +63,18 @@ export interface BotCommandDeps {
   watchlistPath?: string;
   journalPath?: string;
   kiteSnapshotPath?: string;
+  sandboxPath?: string;
+  shadowPath?: string;
   pricesJsonPath?: string;
   asOfDate?: string;
+  skipAi?: boolean;
   verifyIpFn?: () => Promise<StaticIpCheckResult>;
   fetchLtpFn?: (symbols: string[]) => Promise<Record<string, number>>;
   runEodFn?: () => Promise<Record<string, unknown>>;
+  runPreCloseFn?: () => Promise<Record<string, unknown>>;
   runLiveKiteFn?: () => Promise<string>;
+  geminiFn?: typeof callGemini;
+  fetchNewsFn?: typeof fetchStockNewsHeadlines;
 }
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
@@ -69,7 +90,12 @@ const fmtSignedPct = (n: number): string => `${n >= 0 ? "+" : ""}${n.toFixed(2)}
 
 export const BOT_COMMANDS = [
   { command: "holdings", description: "Portfolio, P&L, cash margin, hold-guard & GTTs" },
+  { command: "sandbox", description: "Compounding paper portfolio, P&L & net fees" },
+  { command: "sandboxtrades", description: "Recent closed sandbox paper trades" },
   { command: "scan", description: "Top breakout & near-breakout swing setups" },
+  { command: "explain", description: "AI + math breakdown: /explain SYMBOL" },
+  { command: "ask", description: "Ask Gemini analyst: /ask QUESTION" },
+  { command: "ailog", description: "30-day AI A/B filter vs skipped shadow log" },
   { command: "breadth", description: "NSE watchlist breadth & market regime" },
   { command: "alerts", description: "List active & recently triggered price alerts" },
   { command: "watch", description: "Set alert: /watch SYMBOL ABOVE PRICE [SL] [TGT]" },
@@ -82,6 +108,7 @@ export const BOT_COMMANDS = [
   { command: "closetrade", description: "Close open trade: /closetrade SYM EXIT_PRICE" },
   { command: "journal", description: "Recent decision journal entries" },
   { command: "status", description: "DuckDB, market hours, alerts & IP health" },
+  { command: "preclose", description: "Run 15:05 pre-close exit/entry check now" },
   { command: "eod", description: "Run EOD Bhavcopy ingest, scan & digest now" },
   { command: "help", description: "Show all bot commands & examples" },
 ] as const;
@@ -424,9 +451,9 @@ function handleSize(args: string[], deps: BotCommandDeps): string {
     `Limit Entry: ${fmtInr(res.entry_price)} (Value: ${fmtInr(res.position_value_inr)})`,
     `GTT Stop-Loss: ${fmtInr(res.stop_loss)}`,
     res.target !== null
-      ? `GTT Target: ${fmtInr(res.target)} (R:R 1:${res.risk_reward_ratio?.toFixed(2)})`
+      ? `GTT Target: ${fmtInr(res.target)} (Gross 1:${res.risk_reward_ratio?.toFixed(2)} | Net 1:${res.net_risk_reward_ratio?.toFixed(2)})`
       : "GTT Target: N/A",
-    `Max Risk: <b>${fmtInr(res.max_risk_inr)}</b> / ₹100.00 cap`,
+    `Max Risk: <b>${fmtInr(res.max_risk_inr)}</b> / ₹100.00 cap | Est. Zerodha Fees: ~${fmtInr(res.estimated_charges_inr)}`,
   ].join("\n");
 }
 
@@ -553,7 +580,7 @@ function handleLogTrade(args: string[], deps: BotCommandDeps): string {
   ].join("\n");
 }
 
-function handleCloseTrade(args: string[], deps: BotCommandDeps): string {
+async function handleCloseTrade(args: string[], deps: BotCommandDeps): Promise<string> {
   if (args.length < 2) {
     return "Usage: <code>/closetrade SYMBOL EXIT_PRICE</code>\nExample: <code>/closetrade SBIN 550</code>";
   }
@@ -576,6 +603,9 @@ function handleCloseTrade(args: string[], deps: BotCommandDeps): string {
     pos.entry_price > pos.stop_loss
       ? (exitPrice - pos.entry_price) / (pos.entry_price - pos.stop_loss)
       : 0;
+  const exitDate = deps.asOfDate ?? getIstParts().date;
+  const daysHeld = countTradingDaysHeld(pos.entry_date, exitDate);
+  const breadth = computeMarketBreadth(db);
   const ts = getIstParts().iso.replace("T", " ").slice(0, 19);
   db.execute(
     `UPDATE trade_log SET status = 'CLOSED', notes = ${sqlLiteral(
@@ -583,10 +613,30 @@ function handleCloseTrade(args: string[], deps: BotCommandDeps): string {
     )}, updated_at = TIMESTAMP ${sqlLiteral(ts)} WHERE trade_id = ${sqlLiteral(pos.trade_id)};`
   );
 
+  const pmEntry = await generateAndLogTradePostMortem({
+    symbol: pos.symbol,
+    source: "REAL",
+    qty: pos.qty,
+    entryDate: pos.entry_date,
+    exitDate,
+    entryPrice: pos.entry_price,
+    exitPrice,
+    netPnlInr: pnl,
+    rMultiple: round2(rMult),
+    daysHeld,
+    exitReason: "MANUAL_EXIT",
+    regime: breadth.regime,
+    journalPath: deps.journalPath ?? DEFAULT_JOURNAL_PATH,
+    geminiFn: deps.skipAi
+      ? async () => ({ ok: false, text: "", latency_ms: 0, model: "disabled" })
+      : deps.geminiFn,
+  });
+
   return [
     `<b>✅ Trade Closed (${escHtml(pos.symbol)})</b>`,
     `Qty: ${pos.qty} | Entry: ${fmtInr(pos.entry_price)} → Exit: ${fmtInr(exitPrice)}`,
     `Realized P&amp;L: <b>${fmtSignedInr(pnl)}</b> (${rMult >= 0 ? "+" : ""}${rMult.toFixed(2)}R)`,
+    `<i>📓 Post-mortem logged to journal.yaml (${escHtml(pmEntry.decision)}).</i>`,
   ].join("\n");
 }
 
@@ -644,6 +694,91 @@ async function handleStatus(deps: BotCommandDeps): Promise<string> {
   ].join("\n");
 }
 
+async function handleAnalystCommand(
+  mode: "explain" | "ask",
+  args: string[],
+  deps: BotCommandDeps
+): Promise<string> {
+  const queryText = args.join(" ").trim();
+  if (!queryText) {
+    return mode === "explain"
+      ? "Usage: <code>/explain SYMBOL [question]</code>\nExample: <code>/explain SBIN</code>"
+      : "Usage: <code>/ask YOUR_QUESTION</code>\nExample: <code>/ask should I enter AXISBANK today?</code>";
+  }
+
+  const db = new DuckDBClient(deps.dbPath ?? DEFAULT_DB_PATH);
+  db.initSchema();
+  const watchlist = loadWatchlist(deps.watchlistPath ?? DEFAULT_WATCHLIST_PATH);
+  const breadth = computeMarketBreadth(db);
+  const openTrades = fetchOpenTrades(db);
+  const sbx = loadSandboxPortfolio(deps.sandboxPath ?? DEFAULT_SANDBOX_PATH);
+  const openSymbols = Array.from(
+    new Set([
+      ...openTrades.map((t) => t.symbol),
+      ...sbx.open_positions.map((p) => p.symbol),
+    ])
+  );
+  const snapshot = readKiteSnapshot(deps.kiteSnapshotPath ?? DEFAULT_KITE_SNAPSHOT_PATH);
+  const availableCashInr = snapshot?.available_cash_inr ?? TOTAL_CAPITAL_INR;
+
+  // Load candles for mentioned symbols + explicit first token in /explain
+  const wlSet = new Set(watchlist);
+  const mentioned = new Set<string>();
+  for (const tok of queryText.toUpperCase().replace(/[^A-Z0-9.\s]/g, " ").split(/\s+/)) {
+    if (!tok) continue;
+    const norm = tok.endsWith(".NS") ? tok : `${tok}.NS`;
+    if (wlSet.has(norm) || mode === "explain") {
+      try {
+        const clean = normalizeNseSymbol(tok);
+        if (wlSet.has(clean)) mentioned.add(clean);
+      } catch {
+        // ignore invalid tokens
+      }
+    }
+  }
+  if (mode === "explain" && mentioned.size === 0 && args[0]) {
+    try {
+      mentioned.add(normalizeNseSymbol(args[0]));
+    } catch {
+      // ignore
+    }
+  }
+
+  const targetList = Array.from(mentioned).slice(0, 3);
+  const candlesBySymbol =
+    targetList.length > 0 ? loadCandlesBySymbol(db, targetList) : new Map();
+  const ltpMap = await resolveLtpMap(targetList, deps);
+
+  const res = await answerTelegramAnalystQuery({
+    mode,
+    queryText,
+    watchlist,
+    candlesBySymbol,
+    ltpMap,
+    breadth,
+    openSymbols,
+    availableCashInr,
+    journalPath: deps.journalPath ?? DEFAULT_JOURNAL_PATH,
+    geminiFn: deps.skipAi
+      ? async () => ({ ok: false, text: "", latency_ms: 0, model: "disabled" })
+      : deps.geminiFn,
+    fetchNewsFn: deps.fetchNewsFn,
+  });
+
+  const title = mode === "explain" ? "🔍 AI Stock Breakdown" : "🤖 Gemini Swing Analyst";
+  if (res.used_ai && res.ai_reply) {
+    return (
+      `<b>${title}</b>\n` +
+      `<pre>${escHtml(res.deterministic_summary)}</pre>\n\n` +
+      `${escHtml(res.ai_reply)}`
+    );
+  }
+  return (
+    `<b>${title} (Deterministic Fallback)</b>\n` +
+    `<pre>${escHtml(res.deterministic_summary)}</pre>`
+  );
+}
+
 function handleHelp(): string {
   const lines = ["<b>🤖 agy-swing Telegram Commands</b>"];
   for (const cmd of BOT_COMMANDS) {
@@ -652,10 +787,11 @@ function handleHelp(): string {
   lines.push(
     "\n<b>Examples:</b>\n" +
       "<code>/holdings</code> (fast local + snapshot)\n" +
-      "<code>/holdings live</code> (live Kite MCP query)\n" +
+      "<code>/explain SBIN</code> (candlesticks + sizing + AI)\n" +
+      "<code>/ask should I enter AXISBANK today?</code>\n" +
+      "<code>/ailog</code> (AI A/B shadow scorecard)\n" +
       "<code>/watch RELIANCE ABOVE 1340 1280 1510</code>\n" +
-      "<code>/size SBIN 500 480 550</code>\n" +
-      "<code>/ltp RELIANCE TCS</code>"
+      "<code>/size SBIN 500 480 550</code>"
   );
   return lines.join("\n");
 }
@@ -681,8 +817,53 @@ export async function handleTelegramCommand(
     case "portfolio":
     case "h":
       return handleHoldings(args, deps);
+    case "sandbox":
+    case "sbx": {
+      const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+      const sbx = loadSandboxPortfolio(sbxPath);
+      const syms = sbx.open_positions.map((p) => p.symbol);
+      const ltpMap = await resolveLtpMap(syms, deps);
+      return formatSandboxSummaryHtml(ltpMap, deps.asOfDate ?? getIstParts().date, sbxPath);
+    }
+    case "sandboxtrades": {
+      const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+      const sbx = loadSandboxPortfolio(sbxPath);
+      const recent = sbx.closed_trades.slice(-10).reverse();
+      if (recent.length === 0) {
+        return "<b>🧪 Sandbox Closed Trades</b>\nNo closed sandbox trades yet.";
+      }
+      const lines = [`<b>🧪 Sandbox Closed Trades</b> (latest ${recent.length})`];
+      for (const t of recent) {
+        lines.push(
+          `• <b>${escHtml(t.symbol)}</b> ${t.qty} @ ${fmtInr(t.entry_price)} → ${fmtInr(t.exit_price)} | Net <b>${fmtSignedInr(t.net_pnl_inr)}</b> (${t.r_multiple >= 0 ? "+" : ""}${t.r_multiple.toFixed(2)}R, fees ${fmtInr(t.charges_inr)}) [<code>${escHtml(t.exit_reason)}</code>]`
+        );
+      }
+      return lines.join("\n");
+    }
+    case "sandboxreset": {
+      const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+      const fresh = resetSandboxPortfolio(sbxPath);
+      return `<b>🔄 Sandbox Reset</b>\nCapital reset to <b>${fmtInr(fresh.starting_capital_inr)}</b> (0 open, 0 closed).`;
+    }
+    case "preclose": {
+      const res = deps.runPreCloseFn
+        ? await deps.runPreCloseFn()
+        : await runPreClosePipeline({
+            dbPath: deps.dbPath,
+            alertsPath: deps.alertsPath,
+            watchlistPath: deps.watchlistPath,
+            sandboxPath: deps.sandboxPath,
+          });
+      return `<b>⏰ Pre-Close Check Complete</b>\nDate: ${escHtml(res.as_of_date)} | Regime: <b>${escHtml(res.regime)}</b>`;
+    }
     case "scan":
       return handleScan(deps);
+    case "explain":
+      return handleAnalystCommand("explain", args, deps);
+    case "ask":
+      return handleAnalystCommand("ask", args, deps);
+    case "ailog":
+      return formatAiShadowSummaryHtml(deps.shadowPath ?? DEFAULT_AI_SHADOW_PATH);
     case "breadth":
       return handleBreadth(deps);
     case "alerts":
