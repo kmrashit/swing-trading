@@ -1,14 +1,43 @@
+import { networkInterfaces } from "node:os";
 import { parseArgs } from "node:util";
 import { loadEnvFile } from "./common.ts";
 import { httpRequest } from "./http.ts";
 
 const IP_ENDPOINTS = ["https://api.ipify.org", "https://ipv4.icanhazip.com"] as const;
 
+export interface LocalIpInfo {
+  interface: string;
+  address: string;
+}
+
 export interface StaticIpCheckResult {
   ok: boolean;
   status: "MATCH" | "MISMATCH" | "UNCONFIGURED";
   current_ip: string;
   expected_ip: string | null;
+  local_ips?: LocalIpInfo[];
+}
+
+/** Returns non-internal local IPv4 addresses across active network interfaces. */
+export function getLocalIpv4s(): LocalIpInfo[] {
+  const nets = networkInterfaces();
+  const results: LocalIpInfo[] = [];
+  for (const [iface, entries] of Object.entries(nets)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      const family = String(entry.family);
+      if (!entry.internal && (family === "IPv4" || family === "4") && entry.address) {
+        results.push({ interface: iface, address: entry.address });
+      }
+    }
+  }
+  return results;
+}
+
+export function formatLocalIps(localIps: LocalIpInfo[]): string {
+  return localIps.length > 0
+    ? localIps.map((x) => `${x.address} (${x.interface})`).join(", ")
+    : "Unavailable";
 }
 
 export async function fetchPublicIpv4(timeoutMs = 5000): Promise<string> {
@@ -36,6 +65,7 @@ export async function verifyStaticIp(
   loadEnvFile();
   const configured = (expectedIp ?? process.env.ALLOWED_STATIC_IP ?? "").trim();
   const current = await fetchPublicIpv4();
+  const local_ips = getLocalIpv4s();
 
   if (!configured) {
     return {
@@ -43,6 +73,7 @@ export async function verifyStaticIp(
       status: "UNCONFIGURED",
       current_ip: current,
       expected_ip: null,
+      local_ips,
     };
   }
   if (current === configured) {
@@ -51,6 +82,7 @@ export async function verifyStaticIp(
       status: "MATCH",
       current_ip: current,
       expected_ip: configured,
+      local_ips,
     };
   }
   return {
@@ -58,6 +90,7 @@ export async function verifyStaticIp(
     status: "MISMATCH",
     current_ip: current,
     expected_ip: configured,
+    local_ips,
   };
 }
 

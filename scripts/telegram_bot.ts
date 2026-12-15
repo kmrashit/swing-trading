@@ -21,7 +21,13 @@ import {
   loadEnvFile,
   normalizeNseSymbol,
 } from "./common.ts";
-import { verifyStaticIp, type StaticIpCheckResult } from "./check_ip.ts";
+import {
+  formatLocalIps,
+  getLocalIpv4s,
+  verifyStaticIp,
+  type LocalIpInfo,
+  type StaticIpCheckResult,
+} from "./check_ip.ts";
 import { DuckDBClient, loadCandlesBySymbol, sqlLiteral } from "./db.ts";
 import { runEodPipeline } from "./eod_pipeline.ts";
 import { runEodScan } from "./eod_scan.ts";
@@ -69,6 +75,7 @@ export interface BotCommandDeps {
   asOfDate?: string;
   skipAi?: boolean;
   verifyIpFn?: () => Promise<StaticIpCheckResult>;
+  getLocalIpsFn?: () => LocalIpInfo[];
   fetchLtpFn?: (symbols: string[]) => Promise<Record<string, number>>;
   runEodFn?: () => Promise<Record<string, unknown>>;
   runPreCloseFn?: () => Promise<Record<string, unknown>>;
@@ -495,18 +502,25 @@ async function handleLtp(args: string[], deps: BotCommandDeps): Promise<string> 
 
 async function handleIp(deps: BotCommandDeps): Promise<string> {
   loadEnvFile();
+  const fallbackLocalIps = deps.getLocalIpsFn ? deps.getLocalIpsFn() : getLocalIpv4s();
   let res: StaticIpCheckResult;
   try {
     res = deps.verifyIpFn ? await deps.verifyIpFn() : await verifyStaticIp(undefined, true);
   } catch (err) {
-    return `<b>⚠️ Static IP Check Error</b>\n<code>${escHtml(err)}</code>`;
+    return [
+      `<b>⚠️ Static IP Check Error</b>`,
+      `Local IP: <code>${escHtml(formatLocalIps(fallbackLocalIps))}</code>`,
+      `<code>${escHtml(err)}</code>`,
+    ].join("\n");
   }
+  const localIps = deps.getLocalIpsFn ? fallbackLocalIps : (res.local_ips ?? fallbackLocalIps);
   const badge = res.ok ? "✅ MATCH (Confirmation Mode)" : "⚠️ MISMATCH (Phone-Action Mode)";
   return [
     `<b>🌐 Static IP Guard</b>`,
     `Status: <b>${badge}</b>`,
-    `Current IP: <code>${escHtml(res.current_ip)}</code>`,
+    `Public IP: <code>${escHtml(res.current_ip)}</code>`,
     `Expected IP: <code>${escHtml(res.expected_ip ?? "UNCONFIGURED")}</code>`,
+    `Local IP: <code>${escHtml(formatLocalIps(localIps))}</code>`,
     res.ok
       ? "Kite MCP order execution is unlocked (requires your confirmation)."
       : "Kite order execution blocked — alerts route here for manual phone execution.",

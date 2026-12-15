@@ -569,6 +569,7 @@ describe("agy-swing Bun suite", () => {
           current_ip: "152.57.137.44",
           expected_ip: "49.200.31.58",
         }),
+        getLocalIpsFn: () => [{ interface: "wlan0", address: "192.168.1.42" }],
       };
 
       const logOut = await handleTelegramCommand("/logtrade BUY SBIN 5 500 480 550", deps);
@@ -598,6 +599,8 @@ describe("agy-swing Bun suite", () => {
       const ipOut = await handleTelegramCommand("/ip", deps);
       expect(ipOut).toContain("MISMATCH");
       expect(ipOut).toContain("49.200.31.58");
+      expect(ipOut).toContain("152.57.137.44");
+      expect(ipOut).toContain("192.168.1.42 (wlan0)");
 
       const statusOut = await handleTelegramCommand("/status", deps);
       expect(statusOut).toContain("Open Trades: 1/2");
