@@ -14,12 +14,13 @@ import {
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
+  DEFAULT_SANDBOX_ARENA_PATH,
   DEFAULT_SANDBOX_PATH,
   DEFAULT_WATCHLIST_PATH,
   loadEnvFile,
 } from "./common.ts";
 import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
-import { runEodScan } from "./eod_scan.ts";
+import { runEodScan, type ScanCandidate } from "./eod_scan.ts";
 import { fetchOpenTrades } from "./hold_guard.ts";
 import { ingestWatchlist, loadWatchlist } from "./ingest_eod.ts";
 import { syncEodWatchAlerts } from "./manage_alerts.ts";
@@ -31,6 +32,10 @@ import {
   openSandboxPosition,
   recordSandboxDailyEquity,
 } from "./sandbox.ts";
+import {
+  runSandboxArenaEodCycle,
+  type ArenaComparisonSummary,
+} from "./sandbox_arena.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
@@ -40,11 +45,32 @@ const esc = (s: unknown): string =>
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 
+/** Builds an ABOVE breakout watch alert and scales target to preserve >= 1:2.6 R:R at trigger price. */
+export function buildBreakoutWatchAlert(c: ScanCandidate, tag: string): {
+  symbol: string;
+  price: number;
+  stopLoss: number;
+  target: number;
+  notes: string;
+} {
+  const watchPrice = round2(c.close * 1.005);
+  const riskPerShare = Math.max(0, watchPrice - c.suggested_stop_loss);
+  const watchTarget = round2(Math.max(c.suggested_target, watchPrice + 2.6 * riskPerShare));
+  return {
+    symbol: c.symbol,
+    price: watchPrice,
+    stopLoss: c.suggested_stop_loss,
+    target: watchTarget,
+    notes: `${tag} score=${c.score} vol=${c.volume_ratio}x`,
+  };
+}
+
 export async function runEodPipeline(options?: {
   dbPath?: string;
   watchlistPath?: string;
   alertsPath?: string;
   sandboxPath?: string;
+  arenaPath?: string;
   shadowPath?: string;
   journalPath?: string;
   skipIngest?: boolean;
@@ -62,6 +88,7 @@ export async function runEodPipeline(options?: {
   const watchlistPath = options?.watchlistPath ?? DEFAULT_WATCHLIST_PATH;
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const sandboxPath = options?.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+  const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const shadowPath = options?.shadowPath ?? DEFAULT_AI_SHADOW_PATH;
   const journalPath = options?.journalPath ?? DEFAULT_JOURNAL_PATH;
   const notifyFn = options?.notifyFn ?? sendTelegramMessage;
@@ -210,26 +237,15 @@ export async function runEodPipeline(options?: {
       target: c.suggested_target,
       notes: `CONFIRMED_AI_OK score=${c.score} vol=${c.volume_ratio}x`,
     })),
-    ...watchOnlyConfirmed.map((c) => ({
-      symbol: c.symbol,
-      price: round2(c.close * 1.005),
-      stopLoss: c.suggested_stop_loss,
-      target: c.suggested_target,
-      notes: `AI_WATCH score=${c.score} vol=${c.volume_ratio}x`,
-    })),
-    ...nearWatches.map((c) => ({
-      symbol: c.symbol,
-      price: round2(c.close * 1.005),
-      stopLoss: c.suggested_stop_loss,
-      target: c.suggested_target,
-      notes: `NEAR_BREAKOUT_WATCH score=${c.score} vol=${c.volume_ratio}x`,
-    })),
+    ...watchOnlyConfirmed.map((c) => buildBreakoutWatchAlert(c, "AI_WATCH")),
+    ...nearWatches.map((c) => buildBreakoutWatchAlert(c, "NEAR_BREAKOUT_WATCH")),
   ].slice(0, syncCount);
 
   const syncedAlerts = allowNewWatches ? syncEodWatchAlerts(watchPool, alertsPath) : [];
 
   // 4. Open sandbox positions ONLY for AI-approved setups and record daily equity
   let sandboxSummary: Record<string, unknown> | null = null;
+  let arenaSummary: ArenaComparisonSummary | null = null;
   if (sandboxEnabled && breadth.as_of_date) {
     const openedList = [];
     if (allowNewWatches) {
@@ -263,6 +279,28 @@ export async function runEodPipeline(options?: {
       opened_today: openedList.length,
       postmortems_logged: postMortemsLogged,
     };
+
+    const pullbackPool = runEodScan({
+      db,
+      symbols,
+      topN: 6,
+      minVolRatio: 0.9,
+      strategy: "pullback",
+    });
+    const allCandlesBySymbol = loadCandlesBySymbol(db, symbols);
+    const arenaRes = await runSandboxArenaEodCycle({
+      candlesBySymbol: allCandlesBySymbol,
+      ltpMap: eodPriceMap,
+      breadth,
+      breakoutCandidates: confirmedPool,
+      pullbackCandidates: pullbackPool,
+      arenaPath,
+      journalPath,
+      skipAi: options?.skipAi,
+      geminiFn: options?.geminiFn,
+      fetchNewsFn: options?.fetchNewsFn,
+    });
+    arenaSummary = arenaRes.summary;
   }
 
   const digestConfirmed = (approvedConfirmed.length > 0 ? approvedConfirmed : confirmedPool).slice(
@@ -334,6 +372,15 @@ export async function runEodPipeline(options?: {
     );
   }
 
+  if (arenaSummary) {
+    const t = arenaSummary.tracks;
+    const fmtTrack = (m: typeof t.breakout) =>
+      `${m.label}: ₹${m.equity_inr.toFixed(0)} (${m.net_return_pct >= 0 ? "+" : ""}${m.net_return_pct.toFixed(1)}%, ${m.closed_trades}T)`;
+    lines.push(
+      `<b>🏟️ 3-Metric Arena:</b> ${fmtTrack(t.breakout)} | ${fmtTrack(t.pullback)} | ${fmtTrack(t.gemini_research)} [<code>${esc(arenaSummary.gemini_reliability.reliability_status)}</code>]`
+    );
+  }
+
   const notifyRes = options?.skipNotify
     ? { sent: false, skipped: true }
     : await notifyFn(lines.join("\n"), { parseMode: "HTML" });
@@ -343,6 +390,7 @@ export async function runEodPipeline(options?: {
     breadth,
     ai_filter: aiFilter,
     sandbox: sandboxSummary,
+    sandbox_arena: arenaSummary,
     top_candidates: digestConfirmed,
     near_breakouts: digestNear,
     synced_alerts_count: syncedAlerts.length,

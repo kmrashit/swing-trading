@@ -16,7 +16,7 @@ import {
 } from "../scripts/charges.ts";
 import { normalizeNseSymbol } from "../scripts/common.ts";
 import { DuckDBClient } from "../scripts/db.ts";
-import { runEodPipeline } from "../scripts/eod_pipeline.ts";
+import { buildBreakoutWatchAlert, runEodPipeline } from "../scripts/eod_pipeline.ts";
 import { runEodScan } from "../scripts/eod_scan.ts";
 import { countTradingDaysHeld, evaluateHoldGuard } from "../scripts/hold_guard.ts";
 import {
@@ -31,7 +31,7 @@ import {
   upsertOhlcvRows,
   type OhlcvRow,
 } from "../scripts/ingest_eod.ts";
-import { loadAlerts, syncEodWatchAlerts, upsertAlert } from "../scripts/manage_alerts.ts";
+import { loadAlerts, setAlertStatus, syncEodWatchAlerts, upsertAlert } from "../scripts/manage_alerts.ts";
 import { sendTelegramMessage } from "../scripts/notify.ts";
 import { runPreClosePipeline } from "../scripts/preclose_pipeline.ts";
 import {
@@ -40,7 +40,7 @@ import {
   openSandboxPosition,
 } from "../scripts/sandbox.ts";
 import { calculatePositionSize, countOpenPositions, formatCncTicket } from "../scripts/sizing.ts";
-import { handleTelegramCommand } from "../scripts/telegram_bot.ts";
+import { handleTelegramCommand, readBatteryStatus } from "../scripts/telegram_bot.ts";
 import { isAlertBreached, isNseMarketHours, runCycle } from "../scripts/watcher.ts";
 import { runBacktest } from "../.agents/skills/backtest-expert/scripts/backtest.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
@@ -531,7 +531,7 @@ describe("agy-swing Bun suite", () => {
     }
   });
 
-  test("Telegram bot handles /holdings, /logtrade, /closetrade, /watch, /alerts, /size, /scan, /ip, /status", async () => {
+  test("Telegram bot handles /holdings, /logtrade, /closetrade, /watch, /alerts, /size, /scan, /status", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-swing-tgbot-"));
     try {
       const dbPath = join(tmp, "test.duckdb");
@@ -570,6 +570,7 @@ describe("agy-swing Bun suite", () => {
           expected_ip: "49.200.31.58",
         }),
         getLocalIpsFn: () => [{ interface: "wlan0", address: "192.168.1.42" }],
+        getBatteryFn: () => ({ percentage: 54, status: "Charging" }),
       };
 
       const logOut = await handleTelegramCommand("/logtrade BUY SBIN 5 500 480 550", deps);
@@ -582,11 +583,17 @@ describe("agy-swing Bun suite", () => {
       expect(holdingsOut).toContain("+₹50.00");
       expect(holdingsOut).toContain("Available Cash: <b>₹3200.00</b>");
       expect(holdingsOut).toContain("ITC.NS");
+      expect(holdingsOut).toContain("2026-12-14 20:00:00 IST");
+      expect(holdingsOut).not.toContain("+05:30");
 
       const watchOut = await handleTelegramCommand("/watch RELIANCE ABOVE 1340 1280 1510", deps);
       expect(watchOut).toContain("Alert Activated");
+      setAlertStatus("RELIANCE.NS-ABOVE-1340.00", "TRIGGERED", alertsPath);
       const alertsOut = await handleTelegramCommand("/alerts", deps);
       expect(alertsOut).toContain("RELIANCE.NS");
+      expect(alertsOut).toContain("IST)");
+      expect(alertsOut).not.toContain("+05:30");
+      setAlertStatus("RELIANCE.NS-ABOVE-1340.00", "ACTIVE", alertsPath);
       const unwatchOut = await handleTelegramCommand("/unwatch RELIANCE", deps);
       expect(unwatchOut).toContain("Deactivated <b>1</b>");
 
@@ -597,13 +604,24 @@ describe("agy-swing Bun suite", () => {
       expect(scanOut).toContain("Swing EOD Scan");
 
       const ipOut = await handleTelegramCommand("/ip", deps);
-      expect(ipOut).toContain("MISMATCH");
-      expect(ipOut).toContain("49.200.31.58");
-      expect(ipOut).toContain("152.57.137.44");
-      expect(ipOut).toContain("192.168.1.42 (wlan0)");
+      expect(ipOut).toContain("Unknown command");
 
       const statusOut = await handleTelegramCommand("/status", deps);
       expect(statusOut).toContain("Open Trades: 1/2");
+      expect(statusOut).toContain("MISMATCH (152.57.137.44)");
+      expect(statusOut).toContain("192.168.1.42 (wlan0)");
+      expect(statusOut).toContain("Battery: <b>54%</b> (<code>Charging</code>)");
+      expect(statusOut).toContain("IST</code>");
+      expect(statusOut).not.toContain("+05:30");
+
+      const ueventPath = join(tmp, "battery_uevent");
+      writeFileSync(
+        ueventPath,
+        "POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_CAPACITY=47\n",
+        "utf-8"
+      );
+      expect(readBatteryStatus(ueventPath)).toEqual({ percentage: 47, status: "Discharging" });
+      expect(readBatteryStatus(join(tmp, "missing_uevent"))).toBeNull();
 
       const closeOut = await handleTelegramCommand("/closetrade SBIN 550", deps);
       expect(closeOut).toContain("Trade Closed");
@@ -612,6 +630,7 @@ describe("agy-swing Bun suite", () => {
 
       const helpOut = await handleTelegramCommand("/help", deps);
       expect(helpOut).toContain("/holdings");
+      expect(helpOut).not.toContain("/ip");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -732,6 +751,7 @@ describe("agy-swing Bun suite", () => {
         dbPath,
         alertsPath,
         sandboxPath,
+        arenaPath: join(tmp, "sandbox_arena.json"),
         asOfDate: "2026-12-15",
         sandboxEnabled: true,
         skipNotify: true,
@@ -822,6 +842,7 @@ describe("agy-swing Bun suite", () => {
         watchlistPath,
         alertsPath,
         sandboxPath,
+        arenaPath: join(tmp, "sandbox_arena.json"),
         shadowPath,
         journalPath,
         skipIngest: true,
@@ -865,6 +886,38 @@ describe("agy-swing Bun suite", () => {
       expect(shadow.entries.find((e) => e.symbol === "SBIN.NS")?.decision).toBe("APPROVE");
       expect(shadow.entries.find((e) => e.symbol === "BANKINDIA.NS")?.decision).toBe("SKIP");
 
+      const watchAlert = buildBreakoutWatchAlert(
+        {
+          symbol: "HDFCLIFE.NS",
+          as_of_date: "2026-12-15",
+          close: 609.3,
+          dma20: 587.76,
+          dma50: 560.87,
+          volume_ratio: 1.44,
+          consolidation_range_pct: 6.8,
+          prior_15d_high: 609.1,
+          suggested_stop_loss: 581.88,
+          suggested_target: 680.59,
+          score: 44.43,
+          qty: 3,
+          position_value_inr: 1827.9,
+          max_risk_inr: 82.26,
+          risk_reward_ratio: 2.6,
+          ticket: "",
+        },
+        "AI_WATCH"
+      );
+      expect(watchAlert.price).toBe(612.35);
+      expect(watchAlert.target).toBe(691.57);
+      const watchSizing = calculatePositionSize({
+        symbol: watchAlert.symbol,
+        entryPrice: watchAlert.price,
+        stopLoss: watchAlert.stopLoss,
+        target: watchAlert.target,
+      });
+      expect(watchSizing.approved).toBe(true);
+      expect(watchSizing.risk_reward_ratio).toBeGreaterThanOrEqual(2.5);
+
       // 4. Advance candles by 4 days hitting targets, run preclose + post-mortem check
       const lastDate = shadow.entries[0].date;
       const baseDt = new Date(`${lastDate}T00:00:00Z`);
@@ -886,6 +939,7 @@ describe("agy-swing Bun suite", () => {
         watchlistPath,
         alertsPath,
         sandboxPath,
+        arenaPath: join(tmp, "sandbox_arena.json"),
         shadowPath,
         journalPath,
         skipIngest: true,
@@ -912,6 +966,7 @@ describe("agy-swing Bun suite", () => {
         alertsPath,
         watchlistPath,
         sandboxPath,
+        arenaPath: join(tmp, "sandbox_arena.json"),
         journalPath,
         asOfDate: "2026-11-05",
         sandboxEnabled: true,

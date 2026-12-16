@@ -42,7 +42,12 @@ export interface SandboxClosedTrade {
   net_pnl_inr: number;
   r_multiple: number;
   days_held: number;
-  exit_reason: "STOP_LOSS_EXIT" | "TARGET_HIT" | "TIME_STOP_REVIEW" | "MANUAL_EXIT";
+  exit_reason:
+    | "STOP_LOSS_EXIT"
+    | "TARGET_HIT"
+    | "TIME_STOP_REVIEW"
+    | "AI_SELL_TREND"
+    | "MANUAL_EXIT";
 }
 
 export interface SandboxEquityPoint {
@@ -144,23 +149,24 @@ export function computeSandboxEquity(
   };
 }
 
-export function openSandboxPosition(params: {
-  symbol: string;
-  entryPrice: number;
-  stopLoss: number;
-  target: number;
-  entryDate?: string;
-  notes?: string;
-  ltpMap?: Record<string, number>;
-  sandboxPath?: string;
-}): {
+/** Opens a position inside an in-memory SandboxPortfolio without disk I/O. */
+export function openPositionInPortfolio(
+  portfolio: SandboxPortfolio,
+  params: {
+    symbol: string;
+    entryPrice: number;
+    stopLoss: number;
+    target: number;
+    entryDate?: string;
+    notes?: string;
+    ltpMap?: Record<string, number>;
+  }
+): {
   opened: boolean;
   reason: string;
   position?: SandboxOpenPosition;
   portfolio: SandboxPortfolio;
 } {
-  const sandboxPath = params.sandboxPath ?? DEFAULT_SANDBOX_PATH;
-  const portfolio = loadSandboxPortfolio(sandboxPath);
   const symbol = normalizeNseSymbol(params.symbol);
 
   if (portfolio.open_positions.some((p) => p.symbol === symbol)) {
@@ -228,7 +234,6 @@ export function openSandboxPosition(params: {
   portfolio.cash_inr = round2(portfolio.cash_inr - actualCost);
   portfolio.total_charges_inr = round2(portfolio.total_charges_inr + actualBuyCharges);
   portfolio.open_positions.push(pos);
-  saveSandboxPortfolio(portfolio, sandboxPath);
 
   return {
     opened: true,
@@ -238,20 +243,45 @@ export function openSandboxPosition(params: {
   };
 }
 
-export function closeSandboxPosition(params: {
+export function openSandboxPosition(params: {
   symbol: string;
-  exitPrice: number;
-  exitReason: SandboxClosedTrade["exit_reason"];
-  exitDate?: string;
-  daysHeld?: number;
+  entryPrice: number;
+  stopLoss: number;
+  target: number;
+  entryDate?: string;
+  notes?: string;
+  ltpMap?: Record<string, number>;
   sandboxPath?: string;
 }): {
-  closed: boolean;
-  trade?: SandboxClosedTrade;
+  opened: boolean;
+  reason: string;
+  position?: SandboxOpenPosition;
   portfolio: SandboxPortfolio;
 } {
   const sandboxPath = params.sandboxPath ?? DEFAULT_SANDBOX_PATH;
   const portfolio = loadSandboxPortfolio(sandboxPath);
+  const res = openPositionInPortfolio(portfolio, params);
+  if (res.opened) {
+    saveSandboxPortfolio(portfolio, sandboxPath);
+  }
+  return res;
+}
+
+/** Closes a position inside an in-memory SandboxPortfolio without disk I/O. */
+export function closePositionInPortfolio(
+  portfolio: SandboxPortfolio,
+  params: {
+    symbol: string;
+    exitPrice: number;
+    exitReason: SandboxClosedTrade["exit_reason"];
+    exitDate?: string;
+    daysHeld?: number;
+  }
+): {
+  closed: boolean;
+  trade?: SandboxClosedTrade;
+  portfolio: SandboxPortfolio;
+} {
   const symbol = normalizeNseSymbol(params.symbol);
   const idx = portfolio.open_positions.findIndex((p) => p.symbol === symbol);
   if (idx < 0) {
@@ -289,26 +319,45 @@ export function closeSandboxPosition(params: {
   portfolio.realized_gross_pnl_inr = round2(portfolio.realized_gross_pnl_inr + grossPnl);
   portfolio.total_charges_inr = round2(portfolio.total_charges_inr + sellCharges);
   portfolio.realized_net_pnl_inr = round2(portfolio.realized_net_pnl_inr + netPnl);
-  saveSandboxPortfolio(portfolio, sandboxPath);
 
   return { closed: true, trade, portfolio };
 }
 
-/**
- * Evaluates all open sandbox positions against hold_guard (STOP_LOSS immediate,
- * TARGET_HIT / TIME_STOP_REVIEW after >=3 trading days) and auto-closes breached exits.
- */
-export function evaluateSandboxExits(params: {
-  ltpMap: Record<string, number>;
-  asOfDate?: string;
+export function closeSandboxPosition(params: {
+  symbol: string;
+  exitPrice: number;
+  exitReason: SandboxClosedTrade["exit_reason"];
+  exitDate?: string;
+  daysHeld?: number;
   sandboxPath?: string;
 }): {
-  closed_trades: SandboxClosedTrade[];
+  closed: boolean;
+  trade?: SandboxClosedTrade;
   portfolio: SandboxPortfolio;
 } {
   const sandboxPath = params.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+  const portfolio = loadSandboxPortfolio(sandboxPath);
+  const res = closePositionInPortfolio(portfolio, params);
+  if (res.closed) {
+    saveSandboxPortfolio(portfolio, sandboxPath);
+  }
+  return res;
+}
+
+/**
+ * Evaluates all open positions in an in-memory SandboxPortfolio against hold_guard without disk I/O.
+ */
+export function evaluatePortfolioExits(
+  portfolio: SandboxPortfolio,
+  params: {
+    ltpMap: Record<string, number>;
+    asOfDate?: string;
+  }
+): {
+  closed_trades: SandboxClosedTrade[];
+  portfolio: SandboxPortfolio;
+} {
   const asOfDate = params.asOfDate ?? getIstParts().date;
-  let portfolio = loadSandboxPortfolio(sandboxPath);
   const closed: SandboxClosedTrade[] = [];
 
   for (const pos of [...portfolio.open_positions]) {
@@ -332,17 +381,15 @@ export function evaluateSandboxExits(params: {
       decision.action === "TARGET_HIT" ||
       decision.action === "TIME_STOP_REVIEW"
     ) {
-      const res = closeSandboxPosition({
+      const res = closePositionInPortfolio(portfolio, {
         symbol: pos.symbol,
         exitPrice: ltp,
         exitReason: decision.action,
         exitDate: asOfDate,
         daysHeld: decision.trading_days_held,
-        sandboxPath,
       });
       if (res.closed && res.trade) {
         closed.push(res.trade);
-        portfolio = res.portfolio;
       }
     }
   }
@@ -350,12 +397,33 @@ export function evaluateSandboxExits(params: {
   return { closed_trades: closed, portfolio };
 }
 
-export function recordSandboxDailyEquity(
-  ltpMap: Record<string, number>,
-  dateStr: string = getIstParts().date,
-  sandboxPath: string = DEFAULT_SANDBOX_PATH
-): SandboxPortfolio {
+/**
+ * Evaluates all open sandbox positions against hold_guard (STOP_LOSS immediate,
+ * TARGET_HIT / TIME_STOP_REVIEW after >=3 trading days) and auto-closes breached exits.
+ */
+export function evaluateSandboxExits(params: {
+  ltpMap: Record<string, number>;
+  asOfDate?: string;
+  sandboxPath?: string;
+}): {
+  closed_trades: SandboxClosedTrade[];
+  portfolio: SandboxPortfolio;
+} {
+  const sandboxPath = params.sandboxPath ?? DEFAULT_SANDBOX_PATH;
   const portfolio = loadSandboxPortfolio(sandboxPath);
+  const res = evaluatePortfolioExits(portfolio, params);
+  if (res.closed_trades.length > 0) {
+    saveSandboxPortfolio(portfolio, sandboxPath);
+  }
+  return res;
+}
+
+/** Records daily equity in an in-memory SandboxPortfolio without disk I/O. */
+export function recordDailyEquityInPortfolio(
+  portfolio: SandboxPortfolio,
+  ltpMap: Record<string, number>,
+  dateStr: string = getIstParts().date
+): SandboxPortfolio {
   const eq = computeSandboxEquity(portfolio, ltpMap);
   const point: SandboxEquityPoint = {
     date: dateStr,
@@ -370,6 +438,16 @@ export function recordSandboxDailyEquity(
   } else {
     portfolio.daily_equity.push(point);
   }
+  return portfolio;
+}
+
+export function recordSandboxDailyEquity(
+  ltpMap: Record<string, number>,
+  dateStr: string = getIstParts().date,
+  sandboxPath: string = DEFAULT_SANDBOX_PATH
+): SandboxPortfolio {
+  const portfolio = loadSandboxPortfolio(sandboxPath);
+  recordDailyEquityInPortfolio(portfolio, ltpMap, dateStr);
   saveSandboxPortfolio(portfolio, sandboxPath);
   return portfolio;
 }

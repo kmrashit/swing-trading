@@ -9,6 +9,7 @@ import {
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
+  DEFAULT_SANDBOX_ARENA_PATH,
   DEFAULT_SANDBOX_PATH,
   DEFAULT_WATCHLIST_PATH,
   getIstParts,
@@ -25,6 +26,10 @@ import {
   loadSandboxPortfolio,
   openSandboxPosition,
 } from "./sandbox.ts";
+import {
+  loadSandboxArena,
+  runSandboxArenaPreCloseCycle,
+} from "./sandbox_arena.ts";
 import { fetchLtpMap, isAlertBreached } from "./watcher.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
 
@@ -39,6 +44,7 @@ export async function runPreClosePipeline(options?: {
   alertsPath?: string;
   watchlistPath?: string;
   sandboxPath?: string;
+  arenaPath?: string;
   journalPath?: string;
   pricesJsonPath?: string;
   asOfDate?: string;
@@ -53,6 +59,7 @@ export async function runPreClosePipeline(options?: {
   const dbPath = options?.dbPath ?? DEFAULT_DB_PATH;
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const sandboxPath = options?.sandboxPath ?? DEFAULT_SANDBOX_PATH;
+  const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const journalPath = options?.journalPath ?? DEFAULT_JOURNAL_PATH;
   const asOfDate = options?.asOfDate ?? getIstParts().date;
   const sandboxEnabled =
@@ -67,11 +74,20 @@ export async function runPreClosePipeline(options?: {
   const breadth = computeMarketBreadth(db);
 
   const sbxBefore = sandboxEnabled ? loadSandboxPortfolio(sandboxPath) : null;
+  const arenaBefore = sandboxEnabled ? loadSandboxArena(arenaPath) : null;
+  const arenaOpenSyms = arenaBefore
+    ? [
+        ...arenaBefore.tracks.breakout.portfolio.open_positions.map((p) => p.symbol),
+        ...arenaBefore.tracks.pullback.portfolio.open_positions.map((p) => p.symbol),
+        ...arenaBefore.tracks.gemini_research.portfolio.open_positions.map((p) => p.symbol),
+      ]
+    : [];
   const symbols = Array.from(
     new Set([
       ...realOpenTrades.map((t) => t.symbol),
       ...alerts.map((a) => normalizeNseSymbol(a.symbol)),
       ...(sbxBefore?.open_positions.map((p) => p.symbol) ?? []),
+      ...arenaOpenSyms,
     ])
   );
 
@@ -148,6 +164,7 @@ export async function runPreClosePipeline(options?: {
   // 3. Sandbox pre-close execution (exits first, then entries if regime allows and AI didn't veto SKIP)
   const sbxClosed = [];
   const sbxOpened = [];
+  let arenaPreRes: Awaited<ReturnType<typeof runSandboxArenaPreCloseCycle>> | null = null;
   if (sandboxEnabled) {
     const exitRes = evaluateSandboxExits({ ltpMap, asOfDate, sandboxPath });
     sbxClosed.push(...exitRes.closed_trades);
@@ -196,6 +213,18 @@ export async function runPreClosePipeline(options?: {
         }
       }
     }
+
+    const arenaCandles =
+      arenaOpenSyms.length > 0 ? loadCandlesBySymbol(db, arenaOpenSyms) : new Map();
+    arenaPreRes = await runSandboxArenaPreCloseCycle({
+      candlesBySymbol: arenaCandles,
+      ltpMap,
+      breadth,
+      asOfDate,
+      arenaPath,
+      skipAi: options?.skipAi,
+      geminiFn: options?.geminiFn,
+    });
   }
 
   const lines = [
@@ -245,6 +274,14 @@ export async function runPreClosePipeline(options?: {
         `  • [OPENED] ${esc(p.symbol)} ${p.qty} @ ₹${p.entry_price.toFixed(2)} (SL ₹${p.stop_loss.toFixed(2)})`
       );
     }
+    if (arenaPreRes) {
+      const c = arenaPreRes.closed_today;
+      if (c.breakout + c.pullback + c.gemini_research > 0) {
+        lines.push(
+          `  • Arena Exits: Breakout ${c.breakout} | Pullback ${c.pullback} | Gemini ${c.gemini_research}`
+        );
+      }
+    }
   }
 
   if (!options?.skipNotify) {
@@ -259,6 +296,7 @@ export async function runPreClosePipeline(options?: {
     ai_tie_breaker: tieBreaker,
     sandbox_closed: sbxClosed,
     sandbox_opened: sbxOpened,
+    arena_closed: arenaPreRes?.closed_today ?? null,
   };
 }
 

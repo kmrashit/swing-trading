@@ -12,6 +12,7 @@ export const DEFAULT_KITE_SNAPSHOT_PATH = resolve(DATA_DIR, "kite_snapshot.json"
 export const DEFAULT_BENCHMARK_PATH = resolve(DATA_DIR, "device_benchmark.json");
 export const DEFAULT_BHAVCOPY_DIR = resolve(DATA_DIR, "bhavcopy");
 export const DEFAULT_SANDBOX_PATH = resolve(DATA_DIR, "sandbox_portfolio.json");
+export const DEFAULT_SANDBOX_ARENA_PATH = resolve(DATA_DIR, "sandbox_arena.json");
 export const DEFAULT_AI_SHADOW_PATH = resolve(DATA_DIR, "ai_shadow_log.json");
 export const SCHEMA_PATH = resolve(DATA_DIR, "schema.sql");
 

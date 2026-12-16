@@ -12,7 +12,7 @@ import {
   TOTAL_CAPITAL_INR,
 } from "../../../../scripts/common.ts";
 import { DuckDBClient, loadCandlesBySymbol } from "../../../../scripts/db.ts";
-import { evaluateSymbolCandles } from "../../../../scripts/eod_scan.ts";
+import { evaluatePullbackCandles, evaluateSymbolCandles } from "../../../../scripts/eod_scan.ts";
 
 interface OpenPosition {
   symbol: string;
@@ -58,13 +58,19 @@ export interface BacktestSummary {
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
+export type BacktestStrategy = "breakout" | "pullback";
+
 export function runBacktest(params: {
   db: DuckDBClient;
+  strategy?: BacktestStrategy;
+  fromDate?: string;
+  toDate?: string;
   maxHoldDays?: number;
   minHoldDays?: number;
   minVolRatio?: number;
   minBreadth20Pct?: number;
 }): BacktestSummary {
+  const strategy = params.strategy ?? "breakout";
   const maxHold = params.maxHoldDays ?? MAX_HOLD_DAYS;
   const minHold = params.minHoldDays ?? MIN_HOLD_DAYS;
   const minBreadth20Pct = params.minBreadth20Pct ?? 40;
@@ -90,7 +96,11 @@ export function runBacktest(params: {
   const closedTrades: ClosedBacktestTrade[] = [];
   const equityCurve: number[] = [TOTAL_CAPITAL_INR];
 
+  const evalFn = strategy === "pullback" ? evaluatePullbackCandles : evaluateSymbolCandles;
+
   for (const currentDate of allDates) {
+    if (params.fromDate && currentDate < params.fromDate) continue;
+    if (params.toDate && currentDate > params.toDate) break;
     const remaining: OpenPosition[] = [];
     for (const pos of openPositions) {
       const idx = dateIndex.get(pos.symbol)?.get(currentDate);
@@ -172,7 +182,7 @@ export function runBacktest(params: {
         if (idx === undefined || idx < 50) continue;
 
         const window = bySymbol.get(sym)!.slice(0, idx + 1);
-        const candidate = evaluateSymbolCandles({
+        const candidate = evalFn({
           symbol: sym,
           candles: window,
           openPositionsCount: openPositions.length,
@@ -247,24 +257,36 @@ if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       db: { type: "string", default: DEFAULT_DB_PATH },
+      strategy: { type: "string", default: "breakout" },
+      "from-date": { type: "string" },
+      "to-date": { type: "string" },
       "max-hold": { type: "string", default: String(MAX_HOLD_DAYS) },
       "min-hold": { type: "string", default: String(MIN_HOLD_DAYS) },
-      "min-vol-ratio": { type: "string", default: "1.25" },
+      "min-vol-ratio": { type: "string" },
       "min-breadth": { type: "string", default: "40" },
     },
   });
 
-  console.log(
-    JSON.stringify(
-      runBacktest({
-        db: new DuckDBClient(values.db),
-        maxHoldDays: Number(values["max-hold"]),
-        minHoldDays: Number(values["min-hold"]),
-        minVolRatio: Number(values["min-vol-ratio"]),
-        minBreadth20Pct: Number(values["min-breadth"]),
-      }),
-      null,
-      2
-    )
-  );
+  const db = new DuckDBClient(values.db);
+  const minVolRatio =
+    values["min-vol-ratio"] !== undefined ? Number(values["min-vol-ratio"]) : undefined;
+  const shared = {
+    db,
+    fromDate: values["from-date"],
+    toDate: values["to-date"],
+    maxHoldDays: Number(values["max-hold"]),
+    minHoldDays: Number(values["min-hold"]),
+    minVolRatio,
+    minBreadth20Pct: Number(values["min-breadth"]),
+  };
+
+  if (values.strategy === "both") {
+    const breakout = runBacktest({ ...shared, strategy: "breakout" });
+    const pullback = runBacktest({ ...shared, strategy: "pullback" });
+    console.log(JSON.stringify({ breakout, pullback }, null, 2));
+  } else {
+    const strategy: BacktestStrategy =
+      values.strategy === "pullback" ? "pullback" : "breakout";
+    console.log(JSON.stringify(runBacktest({ ...shared, strategy }), null, 2));
+  }
 }

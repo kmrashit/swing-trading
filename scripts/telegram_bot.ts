@@ -13,6 +13,7 @@ import {
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
   DEFAULT_KITE_SNAPSHOT_PATH,
+  DEFAULT_SANDBOX_ARENA_PATH,
   DEFAULT_SANDBOX_PATH,
   DEFAULT_WATCHLIST_PATH,
   MAX_OPEN_POSITIONS,
@@ -42,6 +43,11 @@ import {
   loadSandboxPortfolio,
   resetSandboxPortfolio,
 } from "./sandbox.ts";
+import {
+  formatSandboxArenaHtml,
+  loadSandboxArena,
+  resetSandboxArena,
+} from "./sandbox_arena.ts";
 import { calculatePositionSize, countOpenPositions } from "./sizing.ts";
 import { fetchLtpMap, isNseMarketHours } from "./watcher.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
@@ -63,6 +69,11 @@ export interface KiteSnapshot {
   notes?: string;
 }
 
+export interface BatteryStatus {
+  percentage: number;
+  status: string;
+}
+
 export interface BotCommandDeps {
   dbPath?: string;
   alertsPath?: string;
@@ -70,18 +81,50 @@ export interface BotCommandDeps {
   journalPath?: string;
   kiteSnapshotPath?: string;
   sandboxPath?: string;
+  arenaPath?: string;
   shadowPath?: string;
   pricesJsonPath?: string;
   asOfDate?: string;
   skipAi?: boolean;
   verifyIpFn?: () => Promise<StaticIpCheckResult>;
   getLocalIpsFn?: () => LocalIpInfo[];
+  getBatteryFn?: () => BatteryStatus | null;
   fetchLtpFn?: (symbols: string[]) => Promise<Record<string, number>>;
   runEodFn?: () => Promise<Record<string, unknown>>;
   runPreCloseFn?: () => Promise<Record<string, unknown>>;
   runLiveKiteFn?: () => Promise<string>;
   geminiFn?: typeof callGemini;
   fetchNewsFn?: typeof fetchStockNewsHeadlines;
+}
+
+const DEFAULT_BATTERY_UEVENT_PATH = "/sys/class/power_supply/battery/uevent";
+
+/** Reads battery percentage and charging status from Linux power_supply sysfs. */
+export function readBatteryStatus(
+  ueventPath: string = DEFAULT_BATTERY_UEVENT_PATH
+): BatteryStatus | null {
+  if (!existsSync(ueventPath)) return null;
+  try {
+    const raw = readFileSync(ueventPath, "utf-8");
+    let capacity: number | null = null;
+    let status = "";
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf("=");
+      if (idx === -1) continue;
+      const key = line.slice(0, idx).trim();
+      const val = line.slice(idx + 1).trim();
+      if (key === "POWER_SUPPLY_CAPACITY") {
+        const parsed = Number(val);
+        if (Number.isFinite(parsed)) capacity = parsed;
+      } else if (key === "POWER_SUPPLY_STATUS") {
+        status = val;
+      }
+    }
+    if (capacity === null || !status) return null;
+    return { percentage: capacity, status };
+  } catch {
+    return null;
+  }
 }
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
@@ -95,10 +138,21 @@ const fmtInr = (n: number): string => `₹${n.toFixed(2)}`;
 const fmtSignedInr = (n: number): string => `${n >= 0 ? "+" : "-"}₹${Math.abs(n).toFixed(2)}`;
 const fmtSignedPct = (n: number): string => `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
 
+function formatIstDisplay(input?: string | Date | null): string {
+  if (input === null || input === undefined || input === "") return "";
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) {
+    return String(input).replace("T", " ").replace(/\+05:30$/, " IST");
+  }
+  const p = getIstParts(d);
+  return `${p.date} ${p.iso.slice(11, 19)} IST`;
+}
+
 export const BOT_COMMANDS = [
   { command: "holdings", description: "Portfolio, P&L, cash margin, hold-guard & GTTs" },
   { command: "sandbox", description: "Compounding paper portfolio, P&L & net fees" },
   { command: "sandboxtrades", description: "Recent closed sandbox paper trades" },
+  { command: "arena", description: "3-metric sandbox: Breakout vs Pullback vs Gemini" },
   { command: "scan", description: "Top breakout & near-breakout swing setups" },
   { command: "explain", description: "AI + math breakdown: /explain SYMBOL" },
   { command: "ask", description: "Ask Gemini analyst: /ask QUESTION" },
@@ -109,12 +163,11 @@ export const BOT_COMMANDS = [
   { command: "unwatch", description: "Deactivate active alert: /unwatch SYMBOL" },
   { command: "size", description: "Size trade: /size SYMBOL ENTRY SL [TARGET]" },
   { command: "ltp", description: "Live price & DMA check: /ltp SYMBOL..." },
-  { command: "ip", description: "Check static IP (49.200.31.58) status" },
   { command: "trades", description: "Recent open & closed trades in trade_log" },
   { command: "logtrade", description: "Log fill: /logtrade BUY SYM QTY ENTRY SL TGT" },
   { command: "closetrade", description: "Close open trade: /closetrade SYM EXIT_PRICE" },
   { command: "journal", description: "Recent decision journal entries" },
-  { command: "status", description: "DuckDB, market hours, alerts & IP health" },
+  { command: "status", description: "DuckDB, market hours, alerts, IP & battery" },
   { command: "preclose", description: "Run 15:05 pre-close exit/entry check now" },
   { command: "eod", description: "Run EOD Bhavcopy ingest, scan & digest now" },
   { command: "help", description: "Show all bot commands & examples" },
@@ -230,7 +283,7 @@ async function handleHoldings(args: string[], deps: BotCommandDeps): Promise<str
 
   if (snapshot) {
     lines.push(
-      `\n<b>Zerodha Kite Snapshot</b> (synced <code>${escHtml(snapshot.synced_at)}</code>)`
+      `\n<b>Zerodha Kite Snapshot</b> (synced <code>${escHtml(formatIstDisplay(snapshot.synced_at))}</code>)`
     );
     if (snapshot.available_cash_inr !== undefined) {
       lines.push(`Available Cash: <b>${fmtInr(snapshot.available_cash_inr)}</b>`);
@@ -353,8 +406,9 @@ function handleAlerts(deps: BotCommandDeps): string {
   if (triggered.length > 0) {
     lines.push("\n<b>Recent Triggered:</b>");
     for (const t of triggered) {
+      const when = t.triggered_at ? ` (${escHtml(formatIstDisplay(t.triggered_at))})` : "";
       lines.push(
-        `• ${escHtml(t.symbol)} ${escHtml(t.condition)} ${fmtInr(t.price)} (${escHtml(t.triggered_at ?? "")})`
+        `• ${escHtml(t.symbol)} ${escHtml(t.condition)} ${fmtInr(t.price)}${when}`
       );
     }
   }
@@ -498,33 +552,6 @@ async function handleLtp(args: string[], deps: BotCommandDeps): Promise<string> 
     );
   }
   return lines.join("\n");
-}
-
-async function handleIp(deps: BotCommandDeps): Promise<string> {
-  loadEnvFile();
-  const fallbackLocalIps = deps.getLocalIpsFn ? deps.getLocalIpsFn() : getLocalIpv4s();
-  let res: StaticIpCheckResult;
-  try {
-    res = deps.verifyIpFn ? await deps.verifyIpFn() : await verifyStaticIp(undefined, true);
-  } catch (err) {
-    return [
-      `<b>⚠️ Static IP Check Error</b>`,
-      `Local IP: <code>${escHtml(formatLocalIps(fallbackLocalIps))}</code>`,
-      `<code>${escHtml(err)}</code>`,
-    ].join("\n");
-  }
-  const localIps = deps.getLocalIpsFn ? fallbackLocalIps : (res.local_ips ?? fallbackLocalIps);
-  const badge = res.ok ? "✅ MATCH (Confirmation Mode)" : "⚠️ MISMATCH (Phone-Action Mode)";
-  return [
-    `<b>🌐 Static IP Guard</b>`,
-    `Status: <b>${badge}</b>`,
-    `Public IP: <code>${escHtml(res.current_ip)}</code>`,
-    `Expected IP: <code>${escHtml(res.expected_ip ?? "UNCONFIGURED")}</code>`,
-    `Local IP: <code>${escHtml(formatLocalIps(localIps))}</code>`,
-    res.ok
-      ? "Kite MCP order execution is unlocked (requires your confirmation)."
-      : "Kite order execution blocked — alerts route here for manual phone execution.",
-  ].join("\n");
 }
 
 function handleTrades(deps: BotCommandDeps): string {
@@ -689,22 +716,34 @@ async function handleStatus(deps: BotCommandDeps): Promise<string> {
   ).length;
   const watchlistCount = loadWatchlist(deps.watchlistPath ?? DEFAULT_WATCHLIST_PATH).length;
 
+  const fallbackLocalIps = deps.getLocalIpsFn ? deps.getLocalIpsFn() : getLocalIpv4s();
+  let localIps = fallbackLocalIps;
   let ipStr = "UNCONFIGURED";
   try {
     const ip = deps.verifyIpFn ? await deps.verifyIpFn() : await verifyStaticIp(undefined, true);
     ipStr = `${ip.status} (${ip.current_ip})`;
+    if (!deps.getLocalIpsFn && ip.local_ips) {
+      localIps = ip.local_ips;
+    }
   } catch {
     ipStr = "ERROR";
   }
 
+  const battery = deps.getBatteryFn ? deps.getBatteryFn() : readBatteryStatus();
+  const batteryStr = battery
+    ? `<b>${escHtml(battery.percentage)}%</b> (<code>${escHtml(battery.status)}</code>)`
+    : "<code>N/A</code>";
+
   return [
     `<b>🩺 agy-swing System Status</b>`,
-    `IST Time: <code>${escHtml(getIstParts().iso)}</code>`,
+    `IST Time: <code>${escHtml(formatIstDisplay(new Date()))}</code>`,
     `NSE Market: <b>${isNseMarketHours() ? "OPEN" : "CLOSED"}</b>`,
     `Watchlist: ${watchlistCount} symbols | DuckDB: ${stats?.syms ?? 0} syms, ${stats?.rows ?? 0} bars`,
     `Data Range: <code>${escHtml(stats?.min_d ?? "N/A")}</code> → <code>${escHtml(stats?.max_d ?? "N/A")}</code>`,
     `Open Trades: ${openCount}/${MAX_OPEN_POSITIONS} | Active Alerts: ${activeAlerts}`,
     `Static IP: <code>${escHtml(ipStr)}</code>`,
+    `Local IP: <code>${escHtml(formatLocalIps(localIps))}</code>`,
+    `Battery: ${batteryStr}`,
   ].join("\n");
 }
 
@@ -859,6 +898,24 @@ export async function handleTelegramCommand(
       const fresh = resetSandboxPortfolio(sbxPath);
       return `<b>🔄 Sandbox Reset</b>\nCapital reset to <b>${fmtInr(fresh.starting_capital_inr)}</b> (0 open, 0 closed).`;
     }
+    case "arena": {
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const arena = loadSandboxArena(arenaPath);
+      const syms = Array.from(
+        new Set([
+          ...arena.tracks.breakout.portfolio.open_positions.map((p) => p.symbol),
+          ...arena.tracks.pullback.portfolio.open_positions.map((p) => p.symbol),
+          ...arena.tracks.gemini_research.portfolio.open_positions.map((p) => p.symbol),
+        ])
+      );
+      const ltpMap = await resolveLtpMap(syms, deps);
+      return formatSandboxArenaHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
+    }
+    case "arenareset": {
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const fresh = resetSandboxArena(arenaPath);
+      return `<b>🔄 3-Metric Arena Reset</b>\nAll 3 tracks reset to <b>${fmtInr(fresh.starting_capital_inr)}</b>.`;
+    }
     case "preclose": {
       const res = deps.runPreCloseFn
         ? await deps.runPreCloseFn()
@@ -867,6 +924,7 @@ export async function handleTelegramCommand(
             alertsPath: deps.alertsPath,
             watchlistPath: deps.watchlistPath,
             sandboxPath: deps.sandboxPath,
+            arenaPath: deps.arenaPath,
           });
       return `<b>⏰ Pre-Close Check Complete</b>\nDate: ${escHtml(res.as_of_date)} | Regime: <b>${escHtml(res.regime)}</b>`;
     }
@@ -891,8 +949,6 @@ export async function handleTelegramCommand(
     case "ltp":
     case "price":
       return handleLtp(args, deps);
-    case "ip":
-      return handleIp(deps);
     case "trades":
       return handleTrades(deps);
     case "logtrade":

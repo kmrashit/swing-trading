@@ -13,6 +13,7 @@ data/*.duckdb.wal
 data/*.duckdb.tmp
 data/bhavcopy/
 data/sandbox_portfolio.json
+data/sandbox_arena.json
 data/ai_shadow_log.json
 logs/
 *.log
