@@ -39,6 +39,10 @@
 
 ### Real Money Safety Boundary (Static IP + Confirmation)
 - **Sandbox (`SANDBOX_MODE=true`):** Paper-trades automatically in `data/sandbox_portfolio.json` with exact Zerodha CNC fees (`₹0` brokerage, `0.1%` STT each side, `0.015%` buy stamp duty, NSE+SEBI+IPFT, `18%` GST, `₹18.88` sell DP or `₹4.13` micro-sell `< ₹500`).
+- **3-Metric Sandbox Arena (`data/sandbox_arena.json`, `/arena`):** Runs 3 parallel `₹5,000` compounding portfolios side-by-side in real time:
+  1. **Breakout** (`evaluateSymbolCandles`: Price > 20-DMA > 50-DMA, 15d high breakout, `>= 1.25x` vol).
+  2. **Pullback** (`evaluatePullbackCandles`: rising 20-DMA > 50-DMA, pullback to 20-DMA within 3 bars, green bounce close `>= 20-DMA`, `>= 0.9x` vol).
+  3. **Gemini 10+News+AI** (`requestGeminiTenStockShortlist` selects 10 affordable watchlist stocks → `followUpTenStocksWithNews` checks Google News RSS + sizing to answer `why_buy` & `BUY`/`WATCH`/`SKIP` → `evaluateHoldingsSellOrHoldWithAi` reviews `>= 3d` holdings against market trends and exits on `SELL` as `AI_SELL_TREND`). Hard `STOP_LOSS_EXIT`, `< 3d` `MIN_HOLD_DAYS`, and `15d` `TIME_STOP_REVIEW` remain deterministically enforced.
 - **Real Orders (`Kite MCP`):**
   - **IF** outbound IP `!= 49.200.31.58` → **BLOCK** Kite MCP orders; send a concise `BUY` / `SELL / STOP` Telegram brief for manual execution on your phone.
   - **IF** outbound IP `== 49.200.31.58` → send a **CONFIRMATION REQUIRED** CNC Order & GTT Ticket; only submit via Kite MCP after you explicitly confirm.
@@ -113,11 +117,11 @@ FUNCTION route_real_order_or_exit(signal):
 ### C. `15:05 IST` Pre-Close & `17:15 IST` EOD Pipelines
 ```text
 AT 15:05 IST (preclose_pipeline.ts):
-  1. Fetch live LTPs for open real trades, open sandbox trades, and active alerts.
+  1. Fetch live LTPs for open real trades, open sandbox trades, open Arena positions, and active alerts.
   2. Evaluate hold_guard on real & sandbox open positions -> same-day exit window if triggered.
   3. Check active ABOVE breakout alerts breached before market close.
   4. Ask Gemini 15:05 tie-breaker for any 15d TIME_STOP_REVIEW or provisional breakout.
-  5. If SANDBOX_MODE == true: close triggered exits (+ log AI post-mortem) and open approved breakouts.
+  5. If SANDBOX_MODE == true: close triggered exits (+ log AI post-mortem), open approved breakouts, and run 3-metric Arena pre-close exits (incl. Gemini >=3d Sell/Hold review).
   6. Send 15:05 IST Telegram brief.
 
 AT 17:15 IST (eod_pipeline.ts):
@@ -125,10 +129,10 @@ AT 17:15 IST (eod_pipeline.ts):
   2. Check PrvsClsgPric vs DuckDB close (corporate-action/split guard) -> upsert 151 symbols into DuckDB.
   3. Close sandbox exits & update open AI shadow outcomes (+ log AI post-mortems to memory/journal.yaml).
   4. Compute market breadth (RISK_ON / NEUTRAL / DEFENSIVE).
-  5. Scan confirmed (>=1.25x vol) & near-breakouts (>=1.05x vol).
-  6. Run Gemini trap/sector/news filter on top 3-6 confirmed picks -> log all decisions to data/ai_shadow_log.json.
-  7. Sync top APPROVE/WATCH setups to data/alerts.json (unless DEFENSIVE).
-  8. Open sandbox positions ONLY for APPROVE setups, record daily equity, send Telegram EOD digest.
+  5. Scan confirmed breakouts (>=1.25x vol), near-breakouts (>=1.05x vol), and pullbacks-in-uptrend (>=0.9x vol).
+  6. Run Gemini trap/sector/news filter on top 3-6 confirmed breakout picks -> log all decisions to data/ai_shadow_log.json.
+  7. Sync top APPROVE/WATCH setups to data/alerts.json (with >= 1:2.6 target scaling, unless DEFENSIVE).
+  8. Open sandbox positions for APPROVE setups, run 3-Metric Arena EOD cycle (Breakout, Pullback, Gemini 10-Stock+News BUY + >=3d SELL/HOLD advisor), record daily equity & reliability metrics, and send Telegram EOD digest.
 ```
 
 ---
@@ -150,6 +154,7 @@ flowchart TD
         DuckDB["data/swing_market.duckdb (daily_ohlcv + trade_log)"]
         Alerts["data/alerts.json (Active Price Triggers)"]
         Sandbox["data/sandbox_portfolio.json (Virtual ₹5,000 + Fees)"]
+        Arena["data/sandbox_arena.json (3-Metric Arena: Breakout vs Pullback vs Gemini)"]
         Shadow["data/ai_shadow_log.json (30d A/B Scorecard)"]
         Journal["memory/journal.yaml (Post-Mortem Lessons)"]
     end
@@ -176,7 +181,9 @@ flowchart TD
     EOD -->|"Sync Top Watches"| Alerts
     Alerts --> Watcher & PreClose
     Watcher & PreClose --> Sandbox
-    TGBot <-->|"Commands & Alerts"| UserTG["User on Telegram"]
+    EOD & PreClose --> Arena
+    Gemini -->|"10-Stock + News Why-Buy + Sell/Hold"| Arena
+    TGBot <-->|"Commands (/arena, /status...) & Alerts"| UserTG["User on Telegram"]
     Watcher -->|"Static IP == 49.200.31.58 + Confirm"| KiteMCP
     Watcher -->|"IP Mismatch -> Phone Brief"| UserTG
 ```

@@ -24,9 +24,17 @@ pm2 status
 pm2 logs agy-watcher
 ```
 
-### Manual Runs
+### Manual Runs & Tests
 ```bash
-bun run ingest      # Concurrent EOD OHLCV fetch across 125 NSE watchlist tickers
-bun run scan        # Top 2 consolidation + 20/50-DMA breakout setups
-bun run eod         # Full EOD ingest + scan + alerts sync + Telegram digest
+bun run ingest           # EOD OHLCV fetch (NSE Bhavcopy + Yahoo fallback) across 151 NSE tickers
+bun run sync-bhavcopy-2y # Sync & backfill 2 years of rolling NSE UDiFF CM Bhavcopy archives
+bun run scan             # Top 2 consolidation + 20/50-DMA breakout setups
+bun run preclose         # Run 15:05 IST pre-close exit/entry & Arena check
+bun run eod              # Full EOD ingest + scan + AI filter + 3-Metric Arena + Telegram digest
+bun run sandbox          # Inspect compounding paper portfolio
+bun run tg               # Run Telegram interactive command bot (/holdings, /arena, /scan, /status...)
+bun run bench            # Run device benchmark (CPU, DuckDB, I/O -> data/device_benchmark.json)
+bun test                 # Run unit & integration test suite
 ```
+
+See [AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md) for full trading rules, PM2 schedule, 3-Metric Sandbox Arena (`Breakout` vs `Pullback` vs `Gemini 10+News+AI`), and static-IP execution boundaries.
