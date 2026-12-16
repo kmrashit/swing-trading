@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { DEFAULT_ALERTS_PATH, getIstParts, normalizeNseSymbol } from "./common.ts";
+import { writeJsonAtomic } from "./utils/fs.ts";
 
 export type AlertCondition = "ABOVE" | "BELOW" | "STOP_LOSS" | "TARGET";
 export type AlertStatus = "ACTIVE" | "TRIGGERED" | "INACTIVE";
@@ -35,10 +35,7 @@ export function loadAlerts(alertsPath: string = DEFAULT_ALERTS_PATH): AlertRule[
 }
 
 export function saveAlerts(alerts: AlertRule[], alertsPath: string = DEFAULT_ALERTS_PATH): void {
-  mkdirSync(dirname(alertsPath), { recursive: true });
-  const tmpPath = `${alertsPath}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify({ alerts }, null, 2) + "\n", "utf-8");
-  renameSync(tmpPath, alertsPath);
+  writeJsonAtomic(alertsPath, { alerts });
 }
 
 export function upsertAlert(params: {

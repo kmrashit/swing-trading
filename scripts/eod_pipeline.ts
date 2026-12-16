@@ -37,13 +37,9 @@ import {
   type ArenaComparisonSummary,
 } from "./sandbox_arena.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
+import { escHtml as esc } from "./utils/format.ts";
+import { round2 } from "./utils/math.ts";
 
-const round2 = (n: number): number => Math.round(n * 100) / 100;
-const esc = (s: unknown): string =>
-  String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 
 /** Builds an ABOVE breakout watch alert and scales target to preserve >= 1:2.6 R:R at trigger price. */
 export function buildBreakoutWatchAlert(c: ScanCandidate, tag: string): {

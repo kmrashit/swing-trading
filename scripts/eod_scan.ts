@@ -3,6 +3,7 @@ import { DEFAULT_DB_PATH, DEFAULT_WATCHLIST_PATH, TOTAL_CAPITAL_INR } from "./co
 import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
 import { loadWatchlist } from "./ingest_eod.ts";
 import { calculatePositionSize, countOpenPositions, formatCncTicket } from "./sizing.ts";
+import { mean, round2 } from "./utils/math.ts";
 
 export interface DailyCandle {
   date: string;
@@ -32,8 +33,6 @@ export interface ScanCandidate {
   ticket: string;
 }
 
-const mean = (arr: number[]): number => arr.reduce((a, b) => a + b, 0) / arr.length;
-const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 export function evaluateSymbolCandles(params: {
   symbol: string;

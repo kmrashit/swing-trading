@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   calculateZerodhaCncBuyCharges,
@@ -15,6 +14,8 @@ import {
 } from "./common.ts";
 import { evaluateHoldGuard, type OpenTradeRecord } from "./hold_guard.ts";
 import { calculatePositionSize } from "./sizing.ts";
+import { writeJsonAtomic } from "./utils/fs.ts";
+import { round2 } from "./utils/math.ts";
 
 export interface SandboxOpenPosition {
   trade_id: string;
@@ -69,7 +70,6 @@ export interface SandboxPortfolio {
   daily_equity: SandboxEquityPoint[];
 }
 
-const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 export function createInitialSandboxPortfolio(now: Date = new Date()): SandboxPortfolio {
   const ist = getIstParts(now);
@@ -108,10 +108,7 @@ export function saveSandboxPortfolio(
   portfolio: SandboxPortfolio,
   sandboxPath: string = DEFAULT_SANDBOX_PATH
 ): void {
-  mkdirSync(dirname(sandboxPath), { recursive: true });
-  const tmp = `${sandboxPath}.tmp`;
-  writeFileSync(tmp, JSON.stringify(portfolio, null, 2) + "\n", "utf-8");
-  renameSync(tmp, sandboxPath);
+  writeJsonAtomic(sandboxPath, portfolio);
 }
 
 export function resetSandboxPortfolio(

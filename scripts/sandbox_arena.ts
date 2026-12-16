@@ -1,38 +1,30 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import {
-  evaluateHoldingsSellOrHoldWithAi,
-  followUpTenStocksWithNews,
-  requestGeminiTenStockShortlist,
-  type GeminiHoldingReviewInput,
-  type callGemini,
-  type fetchStockNewsHeadlines,
-} from "./ai_analyst.ts";
+import { type callGemini, type fetchStockNewsHeadlines } from "./ai_analyst.ts";
 import {
   DEFAULT_DB_PATH,
-  DEFAULT_JOURNAL_PATH,
   DEFAULT_SANDBOX_ARENA_PATH,
   DEFAULT_WATCHLIST_PATH,
-  MAX_OPEN_POSITIONS,
-  MIN_HOLD_DAYS,
   TOTAL_CAPITAL_INR,
   getIstParts,
 } from "./common.ts";
 import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
 import { type DailyCandle, type ScanCandidate } from "./eod_scan.ts";
-import { countTradingDaysHeld } from "./hold_guard.ts";
 import { loadWatchlist } from "./ingest_eod.ts";
+import { escHtml, fmtSignedInr, fmtSignedPct } from "./utils/format.ts";
+import { writeJsonAtomic } from "./utils/fs.ts";
+import { round2 } from "./utils/math.ts";
 import {
-  closePositionInPortfolio,
   computeSandboxEquity,
   createInitialSandboxPortfolio,
-  evaluatePortfolioExits,
-  openPositionInPortfolio,
   recordDailyEquityInPortfolio,
-  type SandboxClosedTrade,
   type SandboxPortfolio,
 } from "./sandbox.ts";
+import {
+  getEnabledStrategyPlugins,
+  type StrategyCycleContext,
+  type StrategyId,
+} from "./strategies/registry.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
 
 export type ArenaTrackKey = "breakout" | "pullback" | "gemini_research";
@@ -129,14 +121,6 @@ const TRACK_LABELS: Record<ArenaTrackKey, string> = {
   gemini_research: "3. Gemini 10+News+AI",
 };
 
-const round2 = (n: number): number => Math.round(n * 100) / 100;
-const escHtml = (s: unknown): string =>
-  String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-const fmtSignedInr = (n: number): string => `${n >= 0 ? "+" : "-"}₹${Math.abs(n).toFixed(2)}`;
-const fmtSignedPct = (n: number): string => `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
 
 function createInitialTrackState(now: Date): ArenaTrackState {
   return {
@@ -177,11 +161,8 @@ export function saveSandboxArena(
   arena: SandboxArena,
   arenaPath: string = DEFAULT_SANDBOX_ARENA_PATH
 ): void {
-  mkdirSync(dirname(arenaPath), { recursive: true });
   arena.updated_at = getIstParts().iso;
-  const tmp = `${arenaPath}.tmp`;
-  writeFileSync(tmp, JSON.stringify(arena, null, 2) + "\n", "utf-8");
-  renameSync(tmp, arenaPath);
+  writeJsonAtomic(arenaPath, arena);
 }
 
 export function resetSandboxArena(
@@ -312,121 +293,8 @@ export function computeArenaComparison(
   };
 }
 
-function openCandidatesInTrack(params: {
-  state: ArenaTrackState;
-  candidates: ScanCandidate[];
-  asOfDate: string;
-  ltpMap: Record<string, number>;
-  notePrefix: string;
-}): number {
-  let opened = 0;
-  for (const c of params.candidates) {
-    if (params.state.portfolio.open_positions.length >= MAX_OPEN_POSITIONS) break;
-    const res = openPositionInPortfolio(params.state.portfolio, {
-      symbol: c.symbol,
-      entryPrice: c.close,
-      stopLoss: c.suggested_stop_loss,
-      target: c.suggested_target,
-      entryDate: params.asOfDate,
-      notes: `${params.notePrefix} score=${c.score}`,
-      ltpMap: params.ltpMap,
-    });
-    if (res.opened) opened += 1;
-  }
-  return opened;
-}
-
-async function runGeminiHoldingsReviewOnTrack(params: {
-  arena: SandboxArena;
-  candlesBySymbol: Map<string, DailyCandle[]>;
-  ltpMap: Record<string, number>;
-  breadth: { regime: string; pct_above_20dma: number; pct_above_50dma: number; as_of_date: string | null };
-  asOfDate: string;
-  skipAi?: boolean;
-  newsBySymbol?: Record<string, string[]>;
-  geminiFn?: typeof callGemini;
-  fetchNewsFn?: typeof fetchStockNewsHeadlines;
-}): Promise<SandboxClosedTrade[]> {
-  if (params.skipAi) return [];
-
-  const track = params.arena.tracks.gemini_research;
-  const reviewCandidates: GeminiHoldingReviewInput[] = [];
-
-  for (const pos of track.portfolio.open_positions) {
-    const px = params.ltpMap[pos.symbol];
-    if (px === undefined) continue;
-    const daysHeld = countTradingDaysHeld(pos.entry_date, params.asOfDate);
-    if (daysHeld < MIN_HOLD_DAYS) continue;
-    reviewCandidates.push({
-      symbol: pos.symbol,
-      qty: pos.qty,
-      entry_price: pos.entry_price,
-      entry_date: pos.entry_date,
-      current_price: px,
-      stop_loss: pos.stop_loss,
-      target: pos.target,
-      days_held: daysHeld,
-      buy_charges_inr: pos.buy_charges_inr,
-    });
-  }
-
-  if (reviewCandidates.length === 0) return [];
-
-  const advisorRes = await evaluateHoldingsSellOrHoldWithAi({
-    holdings: reviewCandidates,
-    candlesBySymbol: params.candlesBySymbol,
-    breadth: params.breadth,
-    newsBySymbol: params.newsBySymbol,
-    geminiFn: params.geminiFn,
-    fetchNewsFn: params.fetchNewsFn,
-  });
-
-  if (!advisorRes.used_ai) return [];
-
-  const aiClosed: SandboxClosedTrade[] = [];
-  for (const d of advisorRes.decisions) {
-    const ltp = params.ltpMap[d.symbol];
-    if (ltp === undefined) continue;
-
-    // Replace same-day review for same symbol (e.g., if pre-close ran earlier today)
-    params.arena.gemini_sell_logs = params.arena.gemini_sell_logs.filter(
-      (entry) => !(entry.date === params.asOfDate && entry.symbol === d.symbol)
-    );
-    params.arena.gemini_sell_logs.push({
-      date: params.asOfDate,
-      symbol: d.symbol,
-      days_held: d.days_held,
-      ltp: round2(ltp),
-      unrealized_net_pnl_inr: d.unrealized_net_pnl_inr,
-      regime: params.breadth.regime,
-      decision: d.decision,
-      confidence: d.confidence,
-      trend_assessment: d.trend_assessment,
-      rationale: d.rationale,
-    });
-
-    if (d.decision === "SELL") {
-      const closed = closePositionInPortfolio(track.portfolio, {
-        symbol: d.symbol,
-        exitPrice: ltp,
-        exitReason: "AI_SELL_TREND",
-        exitDate: params.asOfDate,
-        daysHeld: d.days_held,
-      });
-      if (closed.closed && closed.trade) {
-        aiClosed.push(closed.trade);
-      }
-    }
-  }
-
-  if (params.arena.gemini_sell_logs.length > 120) {
-    params.arena.gemini_sell_logs = params.arena.gemini_sell_logs.slice(-120);
-  }
-  return aiClosed;
-}
-
 /**
- * Updates all 3 parallel sandbox tracks on EOD:
+ * Updates enabled parallel sandbox tracks on EOD via the Strategy Registry:
  * 1) Breakout
  * 2) Pullback in Uptrend
  * 3) Gemini 10-Stock Shortlist + Follow-Up News Q&A + AI Sell/Hold Trend Advisor
@@ -443,6 +311,7 @@ export async function runSandboxArenaEodCycle(params: {
   newsBySymbol?: Record<string, string[]>;
   geminiFn?: typeof callGemini;
   fetchNewsFn?: typeof fetchStockNewsHeadlines;
+  enabledStrategies?: readonly StrategyId[] | string;
 }): Promise<{
   arena: SandboxArena;
   summary: ArenaComparisonSummary;
@@ -455,143 +324,42 @@ export async function runSandboxArenaEodCycle(params: {
   const allowEntries =
     params.breadth.regime !== "DEFENSIVE" && params.breadth.regime !== "NO_DATA";
 
-  // 1. Deterministic exits across all 3 tracks (SL always, Target/15d after >=3 trading days)
-  const boExits = evaluatePortfolioExits(arena.tracks.breakout.portfolio, {
-    ltpMap: params.ltpMap,
+  const ctx: StrategyCycleContext = {
     asOfDate,
-  });
-  const pbExits = evaluatePortfolioExits(arena.tracks.pullback.portfolio, {
-    ltpMap: params.ltpMap,
-    asOfDate,
-  });
-  const gmHardExits = evaluatePortfolioExits(arena.tracks.gemini_research.portfolio, {
-    ltpMap: params.ltpMap,
-    asOfDate,
-  });
-
-  // 2. Gemini Sell/Hold trend advisor on remaining open holdings (>=3 trading days held)
-  const gmAiExits = await runGeminiHoldingsReviewOnTrack({
-    arena,
+    allowEntries,
     candlesBySymbol: params.candlesBySymbol,
     ltpMap: params.ltpMap,
     breadth: params.breadth,
-    asOfDate,
+    breakoutCandidates: params.breakoutCandidates,
+    pullbackCandidates: params.pullbackCandidates,
+    journalPath: params.journalPath,
     skipAi: params.skipAi,
     newsBySymbol: params.newsBySymbol,
     geminiFn: params.geminiFn,
     fetchNewsFn: params.fetchNewsFn,
-  });
+    geminiBuyLogs: arena.gemini_buy_logs,
+    geminiSellLogs: arena.gemini_sell_logs,
+  };
 
-  // 3. New entries for Breakout and Pullback tracks
-  let boOpened = 0;
-  let pbOpened = 0;
-  if (allowEntries) {
-    boOpened = openCandidatesInTrack({
-      state: arena.tracks.breakout,
-      candidates: params.breakoutCandidates,
-      asOfDate,
-      ltpMap: params.ltpMap,
-      notePrefix: "Arena Breakout",
-    });
-    pbOpened = openCandidatesInTrack({
-      state: arena.tracks.pullback,
-      candidates: params.pullbackCandidates,
-      asOfDate,
-      ltpMap: params.ltpMap,
-      notePrefix: "Arena Pullback",
-    });
+  const openedToday: Record<ArenaTrackKey, number> = {
+    breakout: 0,
+    pullback: 0,
+    gemini_research: 0,
+  };
+  const closedToday: Record<ArenaTrackKey, number> = {
+    breakout: 0,
+    pullback: 0,
+    gemini_research: 0,
+  };
+
+  const plugins = getEnabledStrategyPlugins(params.enabledStrategies);
+  for (const plugin of plugins) {
+    const trackState = arena.tracks[plugin.id];
+    const exits = await plugin.runExits(trackState, ctx);
+    closedToday[plugin.id] = exits.length;
+    openedToday[plugin.id] = await plugin.runEntries(trackState, ctx);
+    updateTrackEquityAndDrawdown(trackState, params.ltpMap, asOfDate);
   }
-
-  // 4. Gemini 10-stock shortlist -> follow-up news Q&A -> "Why buy?" entries
-  let gmOpened = 0;
-  const gmPortfolio = arena.tracks.gemini_research.portfolio;
-  if (allowEntries && !params.skipAi && gmPortfolio.open_positions.length < MAX_OPEN_POSITIONS) {
-    const eqNow = computeSandboxEquity(gmPortfolio, params.ltpMap);
-    const shortlistRes = await requestGeminiTenStockShortlist({
-      candlesBySymbol: params.candlesBySymbol,
-      breadth: params.breadth,
-      openSymbols: gmPortfolio.open_positions.map((p) => p.symbol),
-      maxSlotBudgetInr: eqNow.compounding_slot_budget_inr,
-      journalPath: params.journalPath ?? DEFAULT_JOURNAL_PATH,
-      geminiFn: params.geminiFn,
-    });
-
-    if (shortlistRes.used_ai && shortlistRes.shortlist.length > 0) {
-      const followRes = await followUpTenStocksWithNews({
-        shortlist: shortlistRes.shortlist,
-        candlesBySymbol: params.candlesBySymbol,
-        breadth: params.breadth,
-        openSymbols: gmPortfolio.open_positions.map((p) => p.symbol),
-        availableCashInr: gmPortfolio.cash_inr,
-        maxAllocationInr: eqNow.compounding_slot_budget_inr,
-        maxRiskInr: eqNow.compounding_max_risk_inr,
-        journalPath: params.journalPath ?? DEFAULT_JOURNAL_PATH,
-        newsBySymbol: params.newsBySymbol,
-        geminiFn: params.geminiFn,
-        fetchNewsFn: params.fetchNewsFn,
-      });
-
-      const enteredSyms = new Set<string>();
-      if (followRes.used_ai) {
-        const buyPicks = followRes.evaluations.filter(
-          (e) => e.decision === "BUY" && e.sizing_approved
-        );
-        for (const pick of buyPicks) {
-          if (gmPortfolio.open_positions.length >= MAX_OPEN_POSITIONS) break;
-          const opened = openPositionInPortfolio(gmPortfolio, {
-            symbol: pick.symbol,
-            entryPrice: pick.close,
-            stopLoss: pick.stop_loss,
-            target: pick.target,
-            entryDate: asOfDate,
-            notes: `Gemini BUY (${pick.confidence}/10): ${pick.why_buy}`.slice(0, 200),
-            ltpMap: params.ltpMap,
-          });
-          if (opened.opened) {
-            gmOpened += 1;
-            enteredSyms.add(pick.symbol);
-          }
-        }
-      }
-
-      arena.gemini_buy_logs = arena.gemini_buy_logs.filter((l) => l.date !== asOfDate);
-      arena.gemini_buy_logs.push({
-        date: asOfDate,
-        regime: params.breadth.regime,
-        used_ai: followRes.used_ai,
-        shortlist_10: shortlistRes.shortlist.map((s) => s.symbol),
-        picks: followRes.evaluations.map((e) => ({
-          symbol: e.symbol,
-          rank: e.rank,
-          decision: e.decision,
-          confidence: e.confidence,
-          news_summary: e.news_summary,
-          why_buy: e.why_buy,
-          entered: enteredSyms.has(e.symbol),
-        })),
-        ...(followRes.fallback_reason ? { fallback_reason: followRes.fallback_reason } : {}),
-      });
-    } else {
-      arena.gemini_buy_logs = arena.gemini_buy_logs.filter((l) => l.date !== asOfDate);
-      arena.gemini_buy_logs.push({
-        date: asOfDate,
-        regime: params.breadth.regime,
-        used_ai: false,
-        shortlist_10: [],
-        picks: [],
-        fallback_reason: shortlistRes.fallback_reason ?? "Gemini shortlist unavailable",
-      });
-    }
-
-    if (arena.gemini_buy_logs.length > 60) {
-      arena.gemini_buy_logs = arena.gemini_buy_logs.slice(-60);
-    }
-  }
-
-  // 5. Mark daily equity & drawdown across all 3 tracks
-  updateTrackEquityAndDrawdown(arena.tracks.breakout, params.ltpMap, asOfDate);
-  updateTrackEquityAndDrawdown(arena.tracks.pullback, params.ltpMap, asOfDate);
-  updateTrackEquityAndDrawdown(arena.tracks.gemini_research, params.ltpMap, asOfDate);
 
   saveSandboxArena(arena, arenaPath);
   const summary = computeArenaComparison(arena, params.ltpMap, asOfDate);
@@ -599,21 +367,13 @@ export async function runSandboxArenaEodCycle(params: {
   return {
     arena,
     summary,
-    opened_today: {
-      breakout: boOpened,
-      pullback: pbOpened,
-      gemini_research: gmOpened,
-    },
-    closed_today: {
-      breakout: boExits.closed_trades.length,
-      pullback: pbExits.closed_trades.length,
-      gemini_research: gmHardExits.closed_trades.length + gmAiExits.length,
-    },
+    opened_today: openedToday,
+    closed_today: closedToday,
   };
 }
 
 /**
- * Pre-close (15:05 IST) exit check across all 3 arena tracks, including Gemini Sell/Hold trend check.
+ * Pre-close (15:05 IST) exit check across enabled arena tracks, including Gemini Sell/Hold trend check.
  */
 export async function runSandboxArenaPreCloseCycle(params: {
   candlesBySymbol: Map<string, DailyCandle[]>;
@@ -624,6 +384,7 @@ export async function runSandboxArenaPreCloseCycle(params: {
   skipAi?: boolean;
   geminiFn?: typeof callGemini;
   fetchNewsFn?: typeof fetchStockNewsHeadlines;
+  enabledStrategies?: readonly StrategyId[] | string;
 }): Promise<{
   closed_today: Record<ArenaTrackKey, number>;
   summary: ArenaComparisonSummary;
@@ -632,36 +393,36 @@ export async function runSandboxArenaPreCloseCycle(params: {
   const asOfDate = params.asOfDate ?? getIstParts().date;
   const arena = loadSandboxArena(arenaPath);
 
-  const boExits = evaluatePortfolioExits(arena.tracks.breakout.portfolio, {
-    ltpMap: params.ltpMap,
+  const ctx: StrategyCycleContext = {
     asOfDate,
-  });
-  const pbExits = evaluatePortfolioExits(arena.tracks.pullback.portfolio, {
-    ltpMap: params.ltpMap,
-    asOfDate,
-  });
-  const gmHardExits = evaluatePortfolioExits(arena.tracks.gemini_research.portfolio, {
-    ltpMap: params.ltpMap,
-    asOfDate,
-  });
-  const gmAiExits = await runGeminiHoldingsReviewOnTrack({
-    arena,
+    allowEntries: false,
     candlesBySymbol: params.candlesBySymbol,
     ltpMap: params.ltpMap,
     breadth: params.breadth,
-    asOfDate,
+    breakoutCandidates: [],
+    pullbackCandidates: [],
     skipAi: params.skipAi,
     geminiFn: params.geminiFn,
     fetchNewsFn: params.fetchNewsFn,
-  });
+    geminiBuyLogs: arena.gemini_buy_logs,
+    geminiSellLogs: arena.gemini_sell_logs,
+  };
+
+  const closedToday: Record<ArenaTrackKey, number> = {
+    breakout: 0,
+    pullback: 0,
+    gemini_research: 0,
+  };
+
+  const plugins = getEnabledStrategyPlugins(params.enabledStrategies);
+  for (const plugin of plugins) {
+    const exits = await plugin.runExits(arena.tracks[plugin.id], ctx);
+    closedToday[plugin.id] = exits.length;
+  }
 
   saveSandboxArena(arena, arenaPath);
   return {
-    closed_today: {
-      breakout: boExits.closed_trades.length,
-      pullback: pbExits.closed_trades.length,
-      gemini_research: gmHardExits.closed_trades.length + gmAiExits.length,
-    },
+    closed_today: closedToday,
     summary: computeArenaComparison(arena, params.ltpMap, asOfDate),
   };
 }

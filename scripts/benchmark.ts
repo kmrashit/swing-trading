@@ -14,6 +14,7 @@ import { runEodScan } from "./eod_scan.ts";
 import { extractFirstCsvFromZip, loadWatchlist, parseNseBhavcopyCsv } from "./ingest_eod.ts";
 import { runBacktest } from "../.agents/skills/backtest-expert/scripts/backtest.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
+import { round2 } from "./utils/math.ts";
 
 export interface DepartmentScore {
   department: string;
@@ -50,7 +51,6 @@ export interface BenchmarkReport {
   recommendations: string[];
 }
 
-const round2 = (n: number): number => Math.round(n * 100) / 100;
 const clampScore = (s: number): number => Math.max(0, Math.min(100, Math.round(s)));
 
 function scoreToGrade(score: number): "S" | "A" | "B" | "C" | "D" {

@@ -8,6 +8,7 @@ import {
   normalizeNseSymbol,
 } from "./common.ts";
 import { DuckDBClient } from "./db.ts";
+import { round2 } from "./utils/math.ts";
 
 export interface PositionSizingResult {
   symbol: string;
@@ -30,7 +31,6 @@ export interface PositionSizingResult {
   available_cash_inr: number;
 }
 
-const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 export function formatCncTicket(result: PositionSizingResult): string {
   if (!result.approved) {
