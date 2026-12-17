@@ -12,7 +12,7 @@ export const ALL_STRATEGY_IDS: readonly StrategyId[] = [
 ] as const;
 
 export const STRATEGY_LABELS: Record<StrategyId, string> = {
-  breakout: "1. Breakout",
+  breakout: "1. Breakout+AI+Intra",
   pullback: "2. Pullback",
   gemini_research: "3. Gemini 10+News+AI",
 };

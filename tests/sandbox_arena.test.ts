@@ -15,6 +15,7 @@ import {
 } from "../scripts/eod_scan.ts";
 import {
   loadSandboxArena,
+  runArenaBreakoutIntradayCycle,
   runSandboxArenaEodCycle,
 } from "../scripts/sandbox_arena.ts";
 import { handleTelegramCommand } from "../scripts/telegram_bot.ts";
@@ -345,11 +346,46 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
         }),
       });
       expect(tgReply).toContain("3-Metric Sandbox Arena");
-      expect(tgReply).toContain("1. Breakout");
+      expect(tgReply).toContain("1. Breakout+AI+Intra");
       expect(tgReply).toContain("2. Pullback");
       expect(tgReply).toContain("3. Gemini 10+News+AI");
       expect(tgReply).toContain("Gemini Reliability Scorecard");
       expect(tgReply).toContain("SBIN.NS");
+
+      // /arenatrades displays open positions and closed AI_SELL_TREND history
+      const tradesReply = await handleTelegramCommand("/arenatrades", {
+        arenaPath,
+        asOfDate: "2026-12-08",
+        fetchLtpFn: async () => ({
+          "TATASTEEL.NS": boCand!.close + 3,
+          "WIPRO.NS": pbCand!.close + 4,
+        }),
+      });
+      expect(tradesReply).toContain("Arena Open &amp; Closed Trades");
+      expect(tradesReply).toContain("TATASTEEL.NS");
+      expect(tradesReply).toContain("WIPRO.NS");
+      expect(tradesReply).toContain("AI_SELL_TREND");
+
+      // Intraday watcher cycle opens slot #2 on Track 1 (Breakout+AI+Intra)
+      const intraRes = runArenaBreakoutIntradayCycle({
+        arenaPath,
+        asOfDate: "2026-12-08",
+        ltpMap: {
+          "TATASTEEL.NS": boCand!.close + 3,
+          "INFY.NS": 400,
+        },
+        entries: [
+          {
+            symbol: "INFY.NS",
+            entryPrice: 400,
+            stopLoss: 380,
+            target: 455,
+            notes: "AI_WATCH intraday breakout",
+          },
+        ],
+      });
+      expect(intraRes.opened_positions).toHaveLength(1);
+      expect(intraRes.opened_positions[0].symbol).toBe("INFY.NS");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

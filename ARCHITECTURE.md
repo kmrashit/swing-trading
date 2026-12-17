@@ -38,11 +38,10 @@
 5. **Auto Post-Mortem:** Whenever a real (`/closetrade`) or sandbox trade closes, Gemini writes a 1–2 line lesson + tags into `memory/journal.yaml` for future EOD scans.
 
 ### Real Money Safety Boundary (Static IP + Confirmation)
-- **Sandbox (`SANDBOX_MODE=true`):** Paper-trades automatically in `data/sandbox_portfolio.json` with exact Zerodha CNC fees (`₹0` brokerage, `0.1%` STT each side, `0.015%` buy stamp duty, NSE+SEBI+IPFT, `18%` GST, `₹18.88` sell DP or `₹4.13` micro-sell `< ₹500`).
-- **3-Metric Sandbox Arena (`data/sandbox_arena.json`, `/arena`):** Runs 3 parallel `₹5,000` compounding portfolios side-by-side in real time:
-  1. **Breakout** (`evaluateSymbolCandles`: Price > 20-DMA > 50-DMA, 15d high breakout, `>= 1.25x` vol).
-  2. **Pullback** (`evaluatePullbackCandles`: rising 20-DMA > 50-DMA, pullback to 20-DMA within 3 bars, green bounce close `>= 20-DMA`, `>= 0.9x` vol).
-  3. **Gemini 10+News+AI** (`requestGeminiTenStockShortlist` selects 10 affordable watchlist stocks → `followUpTenStocksWithNews` checks Google News RSS + sizing to answer `why_buy` & `BUY`/`WATCH`/`SKIP` → `evaluateHoldingsSellOrHoldWithAi` reviews `>= 3d` holdings against market trends and exits on `SELL` as `AI_SELL_TREND`). Hard `STOP_LOSS_EXIT`, `< 3d` `MIN_HOLD_DAYS`, and `15d` `TIME_STOP_REVIEW` remain deterministically enforced.
+- **Unified 3-Metric Sandbox Arena (`SANDBOX_MODE=true`, `data/sandbox_arena.json`, `/arena`, `/arenatrades`):** Runs 3 parallel `₹5,000` compounding portfolios side-by-side with exact Zerodha CNC fees (`₹0` brokerage, `0.1%` STT each side, `0.015%` buy stamp duty, NSE+SEBI+IPFT, `18%` GST, `₹18.88` sell DP or `₹4.13` micro-sell `< ₹500`), pluggable via `ENABLED_STRATEGIES`:
+  1. **Breakout+AI+Intra (`breakout`):** Price > 20-DMA > 50-DMA, 15d high breakout (`>= 1.25x` vol) + Gemini EOD trap/sector/news filter (`APPROVE`) + `15:05 IST` pre-close & `09:15–15:30 IST` intraday alert triggers (`scripts/watcher.ts`).
+  2. **Pullback (`pullback`):** Rising 20-DMA > 50-DMA, pullback to 20-DMA within 3 bars, green bounce close `>= 20-DMA`, `>= 0.9x` vol (`evaluatePullbackCandles`).
+  3. **Gemini 10+News+AI (`gemini_research`):** `requestGeminiTenStockShortlist` selects 10 affordable watchlist stocks → `followUpTenStocksWithNews` checks Google News RSS + sizing to answer `why_buy` & `BUY`/`WATCH`/`SKIP` → `evaluateHoldingsSellOrHoldWithAi` reviews `>= 3d` holdings against market trends and exits on `SELL` as `AI_SELL_TREND`. Hard `STOP_LOSS_EXIT`, `< 3d` `MIN_HOLD_DAYS`, and `15d` `TIME_STOP_REVIEW` remain deterministically enforced.
 - **Real Orders (`Kite MCP`):**
   - **IF** outbound IP `!= 49.200.31.58` → **BLOCK** Kite MCP orders; send a concise `BUY` / `SELL / STOP` Telegram brief for manual execution on your phone.
   - **IF** outbound IP `== 49.200.31.58` → send a **CONFIRMATION REQUIRED** CNC Order & GTT Ticket; only submit via Kite MCP after you explicitly confirm.

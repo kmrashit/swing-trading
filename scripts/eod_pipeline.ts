@@ -15,7 +15,6 @@ import {
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
   DEFAULT_SANDBOX_ARENA_PATH,
-  DEFAULT_SANDBOX_PATH,
   DEFAULT_WATCHLIST_PATH,
   loadEnvFile,
 } from "./common.ts";
@@ -26,13 +25,7 @@ import { ingestWatchlist, loadWatchlist } from "./ingest_eod.ts";
 import { syncEodWatchAlerts } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
 import {
-  computeSandboxEquity,
-  evaluateSandboxExits,
-  loadSandboxPortfolio,
-  openSandboxPosition,
-  recordSandboxDailyEquity,
-} from "./sandbox.ts";
-import {
+  getArenaOpenPositions,
   runSandboxArenaEodCycle,
   type ArenaComparisonSummary,
 } from "./sandbox_arena.ts";
@@ -65,7 +58,6 @@ export async function runEodPipeline(options?: {
   dbPath?: string;
   watchlistPath?: string;
   alertsPath?: string;
-  sandboxPath?: string;
   arenaPath?: string;
   shadowPath?: string;
   journalPath?: string;
@@ -83,7 +75,6 @@ export async function runEodPipeline(options?: {
   const dbPath = options?.dbPath ?? DEFAULT_DB_PATH;
   const watchlistPath = options?.watchlistPath ?? DEFAULT_WATCHLIST_PATH;
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
-  const sandboxPath = options?.sandboxPath ?? DEFAULT_SANDBOX_PATH;
   const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const shadowPath = options?.shadowPath ?? DEFAULT_AI_SHADOW_PATH;
   const journalPath = options?.journalPath ?? DEFAULT_JOURNAL_PATH;
@@ -122,37 +113,8 @@ export async function runEodPipeline(options?: {
     for (const r of latestRows) eodPriceMap[r.symbol] = Number(r.close);
   }
 
-  // 1. Evaluate sandbox exits and mark AI A/B shadow outcomes first so freed slots & lessons apply today
-  let closedToday: Awaited<ReturnType<typeof evaluateSandboxExits>>["closed_trades"] = [];
-  let postMortemsLogged = 0;
+  // 1. Update open AI A/B shadow outcomes before running today's scan
   if (sandboxEnabled && breadth.as_of_date) {
-    const exitRes = evaluateSandboxExits({
-      ltpMap: eodPriceMap,
-      asOfDate: breadth.as_of_date,
-      sandboxPath,
-    });
-    closedToday = exitRes.closed_trades;
-
-    for (const t of closedToday) {
-      await generateAndLogTradePostMortem({
-        symbol: t.symbol,
-        source: "SANDBOX",
-        qty: t.qty,
-        entryDate: t.entry_date,
-        exitDate: t.exit_date,
-        entryPrice: t.entry_price,
-        exitPrice: t.exit_price,
-        netPnlInr: t.net_pnl_inr,
-        rMultiple: t.r_multiple,
-        daysHeld: t.days_held,
-        exitReason: t.exit_reason,
-        regime: breadth.regime,
-        journalPath,
-        geminiFn: options?.skipAi ? async () => ({ ok: false, text: "", latency_ms: 0, model: "disabled" }) : options?.geminiFn,
-      });
-      postMortemsLogged += 1;
-    }
-
     updateAiShadowOutcomes({
       eodPriceMap,
       asOfDate: breadth.as_of_date,
@@ -181,7 +143,7 @@ export async function runEodPipeline(options?: {
   // 3. Second-stage Gemini setup, trap, sector-overlap & news filter on top 3-6 confirmed setups
   const realOpenSyms = fetchOpenTrades(db).map((t) => t.symbol);
   const sbxOpenSyms = sandboxEnabled
-    ? loadSandboxPortfolio(sandboxPath).open_positions.map((p) => p.symbol)
+    ? getArenaOpenPositions(arenaPath, "breakout").map((p) => p.symbol)
     : [];
   const openSymbols = Array.from(new Set([...realOpenSyms, ...sbxOpenSyms]));
 
@@ -239,43 +201,11 @@ export async function runEodPipeline(options?: {
 
   const syncedAlerts = allowNewWatches ? syncEodWatchAlerts(watchPool, alertsPath) : [];
 
-  // 4. Open sandbox positions ONLY for AI-approved setups and record daily equity
+  // 4. Run 3-Metric Sandbox Arena EOD cycle (Track 1 = Breakout+AI+Intra uses AI-approved breakouts)
   let sandboxSummary: Record<string, unknown> | null = null;
   let arenaSummary: ArenaComparisonSummary | null = null;
+  let postMortemsLogged = 0;
   if (sandboxEnabled && breadth.as_of_date) {
-    const openedList = [];
-    if (allowNewWatches) {
-      for (const c of approvedConfirmed) {
-        const res = openSandboxPosition({
-          symbol: c.symbol,
-          entryPrice: c.close,
-          stopLoss: c.suggested_stop_loss,
-          target: c.suggested_target,
-          entryDate: breadth.as_of_date,
-          notes: aiEvalMap.has(c.symbol)
-            ? `EOD AI-Approved (${aiEvalMap.get(c.symbol)?.confidence}/10, score=${c.score})`
-            : `EOD Confirmed (score=${c.score})`,
-          ltpMap: eodPriceMap,
-          sandboxPath,
-        });
-        if (res.opened && res.position) openedList.push(res.position);
-      }
-    }
-    const updatedSbx = recordSandboxDailyEquity(eodPriceMap, breadth.as_of_date, sandboxPath);
-    const eq = computeSandboxEquity(updatedSbx, eodPriceMap);
-    sandboxSummary = {
-      equity_inr: eq.total_equity_inr,
-      return_pct: round2(
-        ((eq.total_equity_inr - updatedSbx.starting_capital_inr) /
-          updatedSbx.starting_capital_inr) *
-          100
-      ),
-      open_count: updatedSbx.open_positions.length,
-      closed_today: closedToday.length,
-      opened_today: openedList.length,
-      postmortems_logged: postMortemsLogged,
-    };
-
     const pullbackPool = runEodScan({
       db,
       symbols,
@@ -288,7 +218,7 @@ export async function runEodPipeline(options?: {
       candlesBySymbol: allCandlesBySymbol,
       ltpMap: eodPriceMap,
       breadth,
-      breakoutCandidates: confirmedPool,
+      breakoutCandidates: approvedConfirmed,
       pullbackCandidates: pullbackPool,
       arenaPath,
       journalPath,
@@ -297,6 +227,43 @@ export async function runEodPipeline(options?: {
       fetchNewsFn: options?.fetchNewsFn,
     });
     arenaSummary = arenaRes.summary;
+
+    const allClosed = [
+      ...arenaRes.closed_trades_by_track.breakout,
+      ...arenaRes.closed_trades_by_track.pullback,
+      ...arenaRes.closed_trades_by_track.gemini_research,
+    ];
+    for (const t of allClosed) {
+      await generateAndLogTradePostMortem({
+        symbol: t.symbol,
+        source: "SANDBOX",
+        qty: t.qty,
+        entryDate: t.entry_date,
+        exitDate: t.exit_date,
+        entryPrice: t.entry_price,
+        exitPrice: t.exit_price,
+        netPnlInr: t.net_pnl_inr,
+        rMultiple: t.r_multiple,
+        daysHeld: t.days_held,
+        exitReason: t.exit_reason,
+        regime: breadth.regime,
+        journalPath,
+        geminiFn: options?.skipAi
+          ? async () => ({ ok: false, text: "", latency_ms: 0, model: "disabled" })
+          : options?.geminiFn,
+      });
+      postMortemsLogged += 1;
+    }
+
+    const t1 = arenaSummary.tracks.breakout;
+    sandboxSummary = {
+      equity_inr: t1.equity_inr,
+      return_pct: t1.net_return_pct,
+      open_count: t1.open_count,
+      closed_today: arenaRes.closed_today.breakout,
+      opened_today: arenaRes.opened_today.breakout,
+      postmortems_logged: postMortemsLogged,
+    };
   }
 
   const digestConfirmed = (approvedConfirmed.length > 0 ? approvedConfirmed : confirmedPool).slice(
@@ -361,19 +328,12 @@ export async function runEodPipeline(options?: {
     }
   }
 
-  if (sandboxSummary) {
-    const retPct = Number(sandboxSummary.return_pct);
-    lines.push(
-      `\n<b>🧪 Sandbox EOD:</b> Equity <b>₹${Number(sandboxSummary.equity_inr).toFixed(2)}</b> (${retPct >= 0 ? "+" : ""}${retPct.toFixed(2)}%) | Open: ${sandboxSummary.open_count}/2 | Closed: ${sandboxSummary.closed_today}, Opened: ${sandboxSummary.opened_today}`
-    );
-  }
-
   if (arenaSummary) {
     const t = arenaSummary.tracks;
     const fmtTrack = (m: typeof t.breakout) =>
       `${m.label}: ₹${m.equity_inr.toFixed(0)} (${m.net_return_pct >= 0 ? "+" : ""}${m.net_return_pct.toFixed(1)}%, ${m.closed_trades}T)`;
     lines.push(
-      `<b>🏟️ 3-Metric Arena:</b> ${fmtTrack(t.breakout)} | ${fmtTrack(t.pullback)} | ${fmtTrack(t.gemini_research)} [<code>${esc(arenaSummary.gemini_reliability.reliability_status)}</code>]`
+      `\n<b>🏟️ 3-Metric Arena:</b> ${fmtTrack(t.breakout)} | ${fmtTrack(t.pullback)} | ${fmtTrack(t.gemini_research)} [<code>${esc(arenaSummary.gemini_reliability.reliability_status)}</code>]`
     );
   }
 

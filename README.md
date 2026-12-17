@@ -32,7 +32,7 @@ bun run scan             # Top 2 consolidation + 20/50-DMA breakout setups
 bun run preclose         # Run 15:05 IST pre-close exit/entry & Arena check
 bun run eod              # Full EOD ingest + scan + AI filter + 3-Metric Arena + Telegram digest
 bun run sandbox          # Inspect compounding paper portfolio
-bun run tg               # Run Telegram interactive command bot (/holdings, /arena, /scan, /status...)
+bun run tg               # Run Telegram interactive command bot (/holdings, /arena, /arenatrades, /scan, /status...)
 bun run bench            # Run device benchmark (CPU, DuckDB, I/O -> data/device_benchmark.json)
 bun test                 # Run unit & integration test suite
 ```

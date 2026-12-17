@@ -47,9 +47,8 @@ export interface BotCommandDeps {
 
 export const BOT_COMMANDS = [
   { command: "holdings", description: "Portfolio, P&L, cash margin, hold-guard & GTTs" },
-  { command: "sandbox", description: "Compounding paper portfolio, P&L & net fees" },
-  { command: "sandboxtrades", description: "Recent closed sandbox paper trades" },
-  { command: "arena", description: "3-metric sandbox: Breakout vs Pullback vs Gemini" },
+  { command: "arena", description: "3-metric sandbox: Breakout+AI vs Pullback vs Gemini" },
+  { command: "arenatrades", description: "Open & closed trades across 3-Metric Arena" },
   { command: "scan", description: "Top breakout & near-breakout swing setups" },
   { command: "explain", description: "AI + math breakdown: /explain SYMBOL" },
   { command: "ask", description: "Ask Gemini analyst: /ask QUESTION" },

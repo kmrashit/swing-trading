@@ -747,11 +747,11 @@ describe("agy-swing Bun suite", () => {
         target: 568,
         alertsPath,
       });
+      const arenaPath = join(tmp, "sandbox_arena.json");
       const preRes = await runPreClosePipeline({
         dbPath,
         alertsPath,
-        sandboxPath,
-        arenaPath: join(tmp, "sandbox_arena.json"),
+        arenaPath,
         asOfDate: "2026-12-15",
         sandboxEnabled: true,
         skipNotify: true,
@@ -760,13 +760,21 @@ describe("agy-swing Bun suite", () => {
       });
       expect((preRes.sandbox_opened as unknown[]).length).toBe(1);
 
+      const arenaTradesOut = await handleTelegramCommand("/arenatrades", {
+        arenaPath,
+        asOfDate: "2026-12-15",
+        fetchLtpFn: async () => ({ "SBIN.NS": 512 }),
+      });
+      expect(arenaTradesOut).toContain("Arena Open &amp; Closed Trades");
+      expect(arenaTradesOut).toContain("SBIN.NS");
+
       const sbxOut = await handleTelegramCommand("/sandbox", {
         sandboxPath,
         asOfDate: "2026-12-15",
         fetchLtpFn: async () => ({ "SBIN.NS": 512 }),
       });
       expect(sbxOut).toContain("Sandbox Compounding Portfolio");
-      expect(sbxOut).toContain("SBIN.NS");
+      expect(sbxOut).toContain("5225.29");
 
       const sbxTradesOut = await handleTelegramCommand("/sandboxtrades", { sandboxPath });
       expect(sbxTradesOut).toContain("TARGET_HIT");
@@ -841,7 +849,6 @@ describe("agy-swing Bun suite", () => {
         dbPath,
         watchlistPath,
         alertsPath,
-        sandboxPath,
         arenaPath: join(tmp, "sandbox_arena.json"),
         shadowPath,
         journalPath,
@@ -938,7 +945,6 @@ describe("agy-swing Bun suite", () => {
         dbPath,
         watchlistPath,
         alertsPath,
-        sandboxPath,
         arenaPath: join(tmp, "sandbox_arena.json"),
         shadowPath,
         journalPath,
@@ -965,7 +971,6 @@ describe("agy-swing Bun suite", () => {
         dbPath,
         alertsPath,
         watchlistPath,
-        sandboxPath,
         arenaPath: join(tmp, "sandbox_arena.json"),
         journalPath,
         asOfDate: "2026-11-05",
@@ -996,7 +1001,7 @@ describe("agy-swing Bun suite", () => {
         dbPath,
         alertsPath,
         watchlistPath,
-        sandboxPath,
+        arenaPath: join(tmp, "sandbox_arena.json"),
         shadowPath,
         journalPath,
         fetchLtpFn: async () => ({ "SBIN.NS": 555 }),

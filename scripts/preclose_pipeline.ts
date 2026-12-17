@@ -10,7 +10,6 @@ import {
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
   DEFAULT_SANDBOX_ARENA_PATH,
-  DEFAULT_SANDBOX_PATH,
   DEFAULT_WATCHLIST_PATH,
   getIstParts,
   loadEnvFile,
@@ -20,14 +19,11 @@ import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
 import { evaluateHoldGuard, fetchOpenTrades } from "./hold_guard.ts";
 import { loadAlerts } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
+import { type SandboxClosedTrade, type SandboxOpenPosition } from "./sandbox.ts";
 import {
-  computeSandboxEquity,
-  evaluateSandboxExits,
-  loadSandboxPortfolio,
-  openSandboxPosition,
-} from "./sandbox.ts";
-import {
-  loadSandboxArena,
+  getAllArenaOpenSymbols,
+  getArenaOpenPositions,
+  runArenaBreakoutIntradayCycle,
   runSandboxArenaPreCloseCycle,
 } from "./sandbox_arena.ts";
 import { fetchLtpMap, isAlertBreached } from "./watcher.ts";
@@ -43,7 +39,6 @@ export async function runPreClosePipeline(options?: {
   dbPath?: string;
   alertsPath?: string;
   watchlistPath?: string;
-  sandboxPath?: string;
   arenaPath?: string;
   journalPath?: string;
   pricesJsonPath?: string;
@@ -58,7 +53,6 @@ export async function runPreClosePipeline(options?: {
   loadEnvFile();
   const dbPath = options?.dbPath ?? DEFAULT_DB_PATH;
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
-  const sandboxPath = options?.sandboxPath ?? DEFAULT_SANDBOX_PATH;
   const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const journalPath = options?.journalPath ?? DEFAULT_JOURNAL_PATH;
   const asOfDate = options?.asOfDate ?? getIstParts().date;
@@ -73,20 +67,11 @@ export async function runPreClosePipeline(options?: {
   const alerts = loadAlerts(alertsPath).filter((a) => a.status === "ACTIVE");
   const breadth = computeMarketBreadth(db);
 
-  const sbxBefore = sandboxEnabled ? loadSandboxPortfolio(sandboxPath) : null;
-  const arenaBefore = sandboxEnabled ? loadSandboxArena(arenaPath) : null;
-  const arenaOpenSyms = arenaBefore
-    ? [
-        ...arenaBefore.tracks.breakout.portfolio.open_positions.map((p) => p.symbol),
-        ...arenaBefore.tracks.pullback.portfolio.open_positions.map((p) => p.symbol),
-        ...arenaBefore.tracks.gemini_research.portfolio.open_positions.map((p) => p.symbol),
-      ]
-    : [];
+  const arenaOpenSyms = sandboxEnabled ? getAllArenaOpenSymbols(arenaPath) : [];
   const symbols = Array.from(
     new Set([
       ...realOpenTrades.map((t) => t.symbol),
       ...alerts.map((a) => normalizeNseSymbol(a.symbol)),
-      ...(sbxBefore?.open_positions.map((p) => p.symbol) ?? []),
       ...arenaOpenSyms,
     ])
   );
@@ -140,11 +125,11 @@ export async function runPreClosePipeline(options?: {
     }
   }
 
+  const breakoutOpenSyms = sandboxEnabled
+    ? getArenaOpenPositions(arenaPath, "breakout").map((p) => p.symbol)
+    : [];
   const openSymbols = Array.from(
-    new Set([
-      ...realOpenTrades.map((t) => t.symbol),
-      ...(sbxBefore?.open_positions.map((p) => p.symbol) ?? []),
-    ])
+    new Set([...realOpenTrades.map((t) => t.symbol), ...breakoutOpenSyms])
   );
   let tieBreaker = { used_ai: false, notes_by_symbol: {} as Record<string, { action_hint: string; rationale: string }> };
   if (!options?.skipAi && tieBreakerItems.length > 0) {
@@ -161,15 +146,57 @@ export async function runPreClosePipeline(options?: {
     });
   }
 
-  // 3. Sandbox pre-close execution (exits first, then entries if regime allows and AI didn't veto SKIP)
-  const sbxClosed = [];
-  const sbxOpened = [];
+  // 3. Sandbox Arena pre-close execution (exits across enabled tracks, then Track 1 Breakout+AI+Intra entries)
+  const sbxClosed: SandboxClosedTrade[] = [];
+  const sbxOpened: SandboxOpenPosition[] = [];
   let arenaPreRes: Awaited<ReturnType<typeof runSandboxArenaPreCloseCycle>> | null = null;
   if (sandboxEnabled) {
-    const exitRes = evaluateSandboxExits({ ltpMap, asOfDate, sandboxPath });
-    sbxClosed.push(...exitRes.closed_trades);
+    const arenaCandles =
+      arenaOpenSyms.length > 0 ? loadCandlesBySymbol(db, arenaOpenSyms) : new Map();
+    arenaPreRes = await runSandboxArenaPreCloseCycle({
+      candlesBySymbol: arenaCandles,
+      ltpMap,
+      breadth,
+      asOfDate,
+      arenaPath,
+      skipAi: options?.skipAi,
+      geminiFn: options?.geminiFn,
+    });
+    sbxClosed.push(
+      ...arenaPreRes.closed_trades_by_track.breakout,
+      ...arenaPreRes.closed_trades_by_track.pullback,
+      ...arenaPreRes.closed_trades_by_track.gemini_research
+    );
 
-    for (const t of exitRes.closed_trades) {
+    if (breadth.regime !== "DEFENSIVE") {
+      const preCloseEntries = breachedEntries
+        .filter((a) => {
+          const sym = normalizeNseSymbol(a.symbol);
+          return a.stop_loss > 0 && a.target > 0 && tieBreaker.notes_by_symbol[sym]?.action_hint !== "SKIP";
+        })
+        .map((a) => {
+          const sym = normalizeNseSymbol(a.symbol);
+          return {
+            symbol: sym,
+            entryPrice: ltpMap[sym],
+            stopLoss: a.stop_loss,
+            target: a.target,
+            notes: `15:05 Pre-Close (${a.notes})`,
+          };
+        });
+
+      if (preCloseEntries.length > 0) {
+        const intraRes = runArenaBreakoutIntradayCycle({
+          ltpMap,
+          entries: preCloseEntries,
+          asOfDate,
+          arenaPath,
+        });
+        sbxOpened.push(...intraRes.opened_positions);
+      }
+    }
+
+    for (const t of sbxClosed) {
       await generateAndLogTradePostMortem({
         symbol: t.symbol,
         source: "SANDBOX",
@@ -189,42 +216,6 @@ export async function runPreClosePipeline(options?: {
           : options?.geminiFn,
       });
     }
-
-    if (breadth.regime !== "DEFENSIVE") {
-      for (const a of breachedEntries) {
-        const sym = normalizeNseSymbol(a.symbol);
-        const ltp = ltpMap[sym];
-        if (ltp === undefined || !a.stop_loss || !a.target) continue;
-        const aiHint = tieBreaker.notes_by_symbol[sym]?.action_hint;
-        if (aiHint === "SKIP") continue;
-
-        const openRes = openSandboxPosition({
-          symbol: sym,
-          entryPrice: ltp,
-          stopLoss: a.stop_loss,
-          target: a.target,
-          entryDate: asOfDate,
-          notes: `15:05 Pre-Close (${a.notes})`,
-          ltpMap,
-          sandboxPath,
-        });
-        if (openRes.opened && openRes.position) {
-          sbxOpened.push(openRes.position);
-        }
-      }
-    }
-
-    const arenaCandles =
-      arenaOpenSyms.length > 0 ? loadCandlesBySymbol(db, arenaOpenSyms) : new Map();
-    arenaPreRes = await runSandboxArenaPreCloseCycle({
-      candlesBySymbol: arenaCandles,
-      ltpMap,
-      breadth,
-      asOfDate,
-      arenaPath,
-      skipAi: options?.skipAi,
-      geminiFn: options?.geminiFn,
-    });
   }
 
   const lines = [
@@ -258,11 +249,10 @@ export async function runPreClosePipeline(options?: {
     }
   }
 
-  if (sandboxEnabled) {
-    const sbxNow = loadSandboxPortfolio(sandboxPath);
-    const eq = computeSandboxEquity(sbxNow, ltpMap);
+  if (sandboxEnabled && arenaPreRes) {
+    const t1 = arenaPreRes.summary.tracks.breakout;
     lines.push(
-      `\n<b>🧪 Sandbox Pre-Close:</b> Closed ${sbxClosed.length}, Opened ${sbxOpened.length} | Equity <b>₹${eq.total_equity_inr.toFixed(2)}</b> (${sbxNow.open_positions.length}/2 open)`
+      `\n<b>🏟️ Arena Pre-Close:</b> Track 1 Equity <b>₹${t1.equity_inr.toFixed(2)}</b> (${t1.open_count}/2 open) | Closed ${sbxClosed.length}, Opened ${sbxOpened.length}`
     );
     for (const t of sbxClosed) {
       lines.push(
@@ -274,14 +264,10 @@ export async function runPreClosePipeline(options?: {
         `  • [OPENED] ${esc(p.symbol)} ${p.qty} @ ₹${p.entry_price.toFixed(2)} (SL ₹${p.stop_loss.toFixed(2)})`
       );
     }
-    if (arenaPreRes) {
-      const c = arenaPreRes.closed_today;
-      if (c.breakout + c.pullback + c.gemini_research > 0) {
-        lines.push(
-          `  • Arena Exits: Breakout ${c.breakout} | Pullback ${c.pullback} | Gemini ${c.gemini_research}`
-        );
-      }
-    }
+    const c = arenaPreRes.closed_today;
+    lines.push(
+      `  • Exits by Track: Breakout ${c.breakout} | Pullback ${c.pullback} | Gemini ${c.gemini_research}`
+    );
   }
 
   if (!options?.skipNotify) {
@@ -306,7 +292,7 @@ if (import.meta.main) {
       db: { type: "string", default: DEFAULT_DB_PATH },
       alerts: { type: "string", default: DEFAULT_ALERTS_PATH },
       watchlist: { type: "string", default: DEFAULT_WATCHLIST_PATH },
-      sandbox: { type: "string", default: DEFAULT_SANDBOX_PATH },
+      arena: { type: "string", default: DEFAULT_SANDBOX_ARENA_PATH },
       "prices-json": { type: "string" },
       "skip-notify": { type: "boolean", default: false },
       "skip-ai": { type: "boolean", default: false },
@@ -317,7 +303,7 @@ if (import.meta.main) {
     dbPath: values.db,
     alertsPath: values.alerts,
     watchlistPath: values.watchlist,
-    sandboxPath: values.sandbox,
+    arenaPath: values.arena,
     pricesJsonPath: values["prices-json"],
     skipNotify: values["skip-notify"],
     skipAi: values["skip-ai"],

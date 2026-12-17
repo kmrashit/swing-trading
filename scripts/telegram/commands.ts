@@ -32,7 +32,9 @@ import {
 } from "../sandbox.ts";
 import {
   formatSandboxArenaHtml,
-  loadSandboxArena,
+  formatSandboxArenaTradesHtml,
+  getAllArenaOpenSymbols,
+  getArenaOpenPositions,
   resetSandboxArena,
 } from "../sandbox_arena.ts";
 import { calculatePositionSize, countOpenPositions } from "../sizing.ts";
@@ -593,11 +595,14 @@ async function handleAnalystCommand(
   const watchlist = loadWatchlist(deps.watchlistPath ?? DEFAULT_WATCHLIST_PATH);
   const breadth = computeMarketBreadth(db);
   const openTrades = fetchOpenTrades(db);
-  const sbx = loadSandboxPortfolio(deps.sandboxPath ?? DEFAULT_SANDBOX_PATH);
+  const arenaOpenBreakout = getArenaOpenPositions(
+    deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH,
+    "breakout"
+  );
   const openSymbols = Array.from(
     new Set([
       ...openTrades.map((t) => t.symbol),
-      ...sbx.open_positions.map((p) => p.symbol),
+      ...arenaOpenBreakout.map((p) => p.symbol),
     ])
   );
   const snapshot = readKiteSnapshot(deps.kiteSnapshotPath ?? DEFAULT_KITE_SNAPSHOT_PATH);
@@ -700,26 +705,36 @@ export async function handleTelegramCommand(
       return handleHoldings(args, deps);
     case "sandbox":
     case "sbx": {
-      const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
-      const sbx = loadSandboxPortfolio(sbxPath);
-      const syms = sbx.open_positions.map((p) => p.symbol);
+      if (deps.sandboxPath) {
+        const sbx = loadSandboxPortfolio(deps.sandboxPath);
+        const syms = sbx.open_positions.map((p) => p.symbol);
+        const ltpMap = await resolveLtpMap(syms, deps);
+        return formatSandboxSummaryHtml(ltpMap, deps.asOfDate ?? getIstParts().date, deps.sandboxPath);
+      }
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const syms = getAllArenaOpenSymbols(arenaPath);
       const ltpMap = await resolveLtpMap(syms, deps);
-      return formatSandboxSummaryHtml(ltpMap, deps.asOfDate ?? getIstParts().date, sbxPath);
+      return formatSandboxArenaHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
     }
     case "sandboxtrades": {
-      const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
-      const sbx = loadSandboxPortfolio(sbxPath);
-      const recent = sbx.closed_trades.slice(-10).reverse();
-      if (recent.length === 0) {
-        return "<b>🧪 Sandbox Closed Trades</b>\nNo closed sandbox trades yet.";
+      if (deps.sandboxPath) {
+        const sbx = loadSandboxPortfolio(deps.sandboxPath);
+        const recent = sbx.closed_trades.slice(-10).reverse();
+        if (recent.length === 0) {
+          return "<b>🧪 Sandbox Closed Trades</b>\nNo closed sandbox trades yet.";
+        }
+        const lines = [`<b>🧪 Sandbox Closed Trades</b> (latest ${recent.length})`];
+        for (const t of recent) {
+          lines.push(
+            `• <b>${escHtml(t.symbol)}</b> ${t.qty} @ ${fmtInr(t.entry_price)} → ${fmtInr(t.exit_price)} | Net <b>${fmtSignedInr(t.net_pnl_inr)}</b> (${t.r_multiple >= 0 ? "+" : ""}${t.r_multiple.toFixed(2)}R, fees ${fmtInr(t.charges_inr)}) [<code>${escHtml(t.exit_reason)}</code>]`
+          );
+        }
+        return lines.join("\n");
       }
-      const lines = [`<b>🧪 Sandbox Closed Trades</b> (latest ${recent.length})`];
-      for (const t of recent) {
-        lines.push(
-          `• <b>${escHtml(t.symbol)}</b> ${t.qty} @ ${fmtInr(t.entry_price)} → ${fmtInr(t.exit_price)} | Net <b>${fmtSignedInr(t.net_pnl_inr)}</b> (${t.r_multiple >= 0 ? "+" : ""}${t.r_multiple.toFixed(2)}R, fees ${fmtInr(t.charges_inr)}) [<code>${escHtml(t.exit_reason)}</code>]`
-        );
-      }
-      return lines.join("\n");
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const syms = getAllArenaOpenSymbols(arenaPath);
+      const ltpMap = await resolveLtpMap(syms, deps);
+      return formatSandboxArenaTradesHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
     }
     case "sandboxreset": {
       const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
@@ -728,16 +743,15 @@ export async function handleTelegramCommand(
     }
     case "arena": {
       const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
-      const arena = loadSandboxArena(arenaPath);
-      const syms = Array.from(
-        new Set([
-          ...arena.tracks.breakout.portfolio.open_positions.map((p) => p.symbol),
-          ...arena.tracks.pullback.portfolio.open_positions.map((p) => p.symbol),
-          ...arena.tracks.gemini_research.portfolio.open_positions.map((p) => p.symbol),
-        ])
-      );
+      const syms = getAllArenaOpenSymbols(arenaPath);
       const ltpMap = await resolveLtpMap(syms, deps);
       return formatSandboxArenaHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
+    }
+    case "arenatrades": {
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const syms = getAllArenaOpenSymbols(arenaPath);
+      const ltpMap = await resolveLtpMap(syms, deps);
+      return formatSandboxArenaTradesHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
     }
     case "arenareset": {
       const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
@@ -751,7 +765,6 @@ export async function handleTelegramCommand(
             dbPath: deps.dbPath,
             alertsPath: deps.alertsPath,
             watchlistPath: deps.watchlistPath,
-            sandboxPath: deps.sandboxPath,
             arenaPath: deps.arenaPath,
           });
       return `<b>⏰ Pre-Close Check Complete</b>\nDate: ${escHtml(res.as_of_date)} | Regime: <b>${escHtml(res.regime)}</b>`;
