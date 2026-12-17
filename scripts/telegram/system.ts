@@ -84,3 +84,35 @@ export function queryLiveKiteViaAgy(): Promise<string> {
     });
   });
 }
+
+/** Executes a confirmed live Kite MCP order/GTT instruction via `agy`. */
+export function executeLiveOrderViaAgy(prompt: string): Promise<string> {
+  return new Promise((resolve) => {
+    const agyBin = (process.env.AGY_BIN ?? "agy").trim() || "agy";
+    const proc = Bun.spawn([agyBin, "--output-format", "text", "-p", prompt], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // ignore kill errors
+      }
+      resolve("Live order command timed out after 60s. Check Kite orders before retrying.");
+    }, 60_000);
+
+    proc.exited.then(async (code) => {
+      clearTimeout(timer);
+      const out = new TextDecoder().decode(await new Response(proc.stdout).arrayBuffer()).trim();
+      const err = new TextDecoder().decode(await new Response(proc.stderr).arrayBuffer()).trim();
+      if (code === 0 && out) {
+        resolve(out.slice(0, 3200));
+      } else {
+        resolve(
+          `Live order unavailable (exit ${code}): ${err.slice(0, 220) || "verify Kite MCP session and orders."}`
+        );
+      }
+    });
+  });
+}

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,17 +8,20 @@ import {
   followUpTenStocksWithNews,
   requestGeminiTenStockShortlist,
 } from "../scripts/ai_analyst.ts";
+import { DuckDBClient } from "../scripts/db.ts";
 import {
   evaluatePullbackCandles,
   evaluateSymbolCandles,
   type DailyCandle,
 } from "../scripts/eod_scan.ts";
+import { upsertOhlcvRows } from "../scripts/ingest_eod.ts";
+import { upsertAlert } from "../scripts/manage_alerts.ts";
 import {
   loadSandboxArena,
   runArenaBreakoutIntradayCycle,
   runSandboxArenaEodCycle,
 } from "../scripts/sandbox_arena.ts";
-import { handleTelegramCommand } from "../scripts/telegram_bot.ts";
+import { BOT_COMMANDS, handleTelegramCommand } from "../scripts/telegram_bot.ts";
 
 function makeBreakoutCandles(days = 55, base = 300): DailyCandle[] {
   const rows: DailyCandle[] = [];
@@ -345,15 +348,15 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
           "SBIN.NS": sbinProfitPx,
         }),
       });
-      expect(tgReply).toContain("3-Metric Sandbox Arena");
+      expect(tgReply).toContain("3-Metric Arena Holdings &amp; Scores");
       expect(tgReply).toContain("1. Breakout+AI+Intra");
       expect(tgReply).toContain("2. Pullback");
       expect(tgReply).toContain("3. Gemini 10+News+AI");
       expect(tgReply).toContain("Gemini Reliability Scorecard");
       expect(tgReply).toContain("SBIN.NS");
 
-      // /arenatrades displays open positions and closed AI_SELL_TREND history
-      const tradesReply = await handleTelegramCommand("/arenatrades", {
+      // /arenatrade & /logsarena replace legacy /arena + /arenatrades
+      const arenaTradeOut = await handleTelegramCommand("/arenaTrade", {
         arenaPath,
         asOfDate: "2026-12-08",
         fetchLtpFn: async () => ({
@@ -361,10 +364,14 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
           "WIPRO.NS": pbCand!.close + 4,
         }),
       });
-      expect(tradesReply).toContain("Arena Open &amp; Closed Trades");
-      expect(tradesReply).toContain("TATASTEEL.NS");
-      expect(tradesReply).toContain("WIPRO.NS");
-      expect(tradesReply).toContain("AI_SELL_TREND");
+      expect(arenaTradeOut).toContain("3-Metric Arena Holdings &amp; Scores");
+      expect(arenaTradeOut).toContain("TATASTEEL.NS");
+      expect(arenaTradeOut).toContain("WIPRO.NS");
+
+      const logsArenaOut = await handleTelegramCommand("/logsArena", { arenaPath });
+      expect(logsArenaOut).toContain("Arena Closed Trade Logs");
+      expect(logsArenaOut).toContain("SBIN.NS");
+      expect(logsArenaOut).toContain("PROFIT");
 
       // Intraday watcher cycle opens slot #2 on Track 1 (Breakout+AI+Intra)
       const intraRes = runArenaBreakoutIntradayCycle({
@@ -386,6 +393,133 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
       });
       expect(intraRes.opened_positions).toHaveLength(1);
       expect(intraRes.opened_positions[0].symbol).toBe("INFY.NS");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Streamlined Telegram commands: /buyTrade, /sellTrade, /addTrade, /listTrade, /watch default & /alerts method tags", async () => {
+    const cmdNames = BOT_COMMANDS.map((c) => c.command as string);
+    expect(cmdNames).not.toContain("ailog");
+    expect(cmdNames).not.toContain("breadth");
+    expect(cmdNames).not.toContain("holdings");
+    expect(cmdNames).not.toContain("logtrade");
+    expect(cmdNames).not.toContain("closetrade");
+    expect(cmdNames).not.toContain("trades");
+    expect(cmdNames).toContain("buytrade");
+    expect(cmdNames).toContain("selltrade");
+    expect(cmdNames).toContain("listtrade");
+    expect(cmdNames).toContain("addtrade");
+    expect(cmdNames).toContain("arenatrade");
+    expect(cmdNames).toContain("logstrade");
+    expect(cmdNames).toContain("logsarena");
+
+    const tmp = mkdtempSync(join(tmpdir(), "agy-cmd-v2-"));
+    try {
+      const dbPath = join(tmp, "test.duckdb");
+      const alertsPath = join(tmp, "alerts.json");
+      const arenaPath = join(tmp, "arena.json");
+      const journalPath = join(tmp, "journal.yaml");
+      const db = new DuckDBClient(dbPath);
+      db.initSchema();
+      upsertOhlcvRows(
+        db,
+        makeBreakoutCandles(55, 300).map((c) => ({ ...c, symbol: "SBIN.NS" }))
+      );
+      writeFileSync(journalPath, "entries: []\n", "utf-8");
+
+      const executedPrompts: string[] = [];
+      const baseDeps = {
+        dbPath,
+        alertsPath,
+        arenaPath,
+        journalPath,
+        asOfDate: "2026-12-08",
+        skipAi: true,
+        fetchLtpFn: async (syms: string[]) =>
+          Object.fromEntries(syms.map((s) => [s, s === "SBIN.NS" ? 500 : 350])),
+        verifyIpFn: async () => ({
+          ok: true,
+          status: "MATCH" as const,
+          current_ip: "49.200.31.58",
+          expected_ip: "49.200.31.58",
+        }),
+        runLiveOrderFn: async (prompt: string) => {
+          executedPrompts.push(prompt);
+          return "ORDER CONFIRMED MOCK";
+        },
+      };
+
+      const buyReq = await handleTelegramCommand("/buyTrade SBIN 500 480 555", baseDeps);
+      expect(buyReq).toContain("CONFIRMATION REQUIRED (BUY)");
+      const buyTokMatch = buyReq.match(/\/buytrade confirm ([A-Z0-9]+)/);
+      expect(buyTokMatch).not.toBeNull();
+
+      const buyExec = await handleTelegramCommand(`/buyTrade confirm ${buyTokMatch![1]}`, baseDeps);
+      expect(buyExec).toContain("ORDER CONFIRMED MOCK");
+      expect(executedPrompts).toHaveLength(1);
+
+      const buyMismatch = await handleTelegramCommand("/buyTrade SBIN 500 480 555", {
+        ...baseDeps,
+        verifyIpFn: async () => ({
+          ok: false,
+          status: "MISMATCH" as const,
+          current_ip: "1.2.3.4",
+          expected_ip: "49.200.31.58",
+        }),
+      });
+      expect(buyMismatch).toContain("Static IP Mismatch");
+      expect(buyMismatch).toContain("/addtrade BUY SBIN");
+
+      const addBuy = await handleTelegramCommand("/addTrade BUY SBIN 5 500 480 555", baseDeps);
+      expect(addBuy).toContain("Open Trade Logged");
+      const listOut = await handleTelegramCommand("/listTrade", baseDeps);
+      expect(listOut).toContain("SBIN.NS");
+
+      const sellTooSoon = await handleTelegramCommand("/sellTrade SBIN 515", {
+        ...baseDeps,
+        asOfDate: new Date().toISOString().slice(0, 10),
+      });
+      expect(sellTooSoon).toContain("Blocked by 3-Day Min Hold Guard");
+
+      const futureDate = new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10);
+      const sellReq = await handleTelegramCommand("/sellTrade SBIN 540", {
+        ...baseDeps,
+        asOfDate: futureDate,
+      });
+      expect(sellReq).toContain("CONFIRMATION REQUIRED (SELL)");
+      const sellTokMatch = sellReq.match(/\/selltrade confirm ([A-Z0-9]+)/);
+      expect(sellTokMatch).not.toBeNull();
+      const sellExec = await handleTelegramCommand(`/sellTrade confirm ${sellTokMatch![1]}`, {
+        ...baseDeps,
+        asOfDate: futureDate,
+      });
+      expect(sellExec).toContain("ORDER CONFIRMED MOCK");
+
+      upsertAlert({
+        symbol: "INFY.NS",
+        condition: "ABOVE",
+        price: 1500,
+        stopLoss: 1450,
+        target: 1630,
+        notes: "CONFIRMED_AI_OK score=55",
+        source: "EOD_SCAN",
+        alertsPath,
+      });
+      const watchDefault = await handleTelegramCommand("/watch", baseDeps);
+      expect(watchDefault).toContain("Watched Unique Symbols");
+      expect(watchDefault).toContain("SBIN.NS");
+      expect(watchDefault).toContain("INFY.NS");
+
+      const alertsOut = await handleTelegramCommand("/alerts", baseDeps);
+      expect(alertsOut).toContain("Track 1 Breakout+AI");
+      expect(alertsOut).toContain("BUY");
+
+      const addSell = await handleTelegramCommand("/addTrade SELL SBIN 540", baseDeps);
+      expect(addSell).toContain("PROFIT");
+      const logsTrade = await handleTelegramCommand("/logsTrade", baseDeps);
+      expect(logsTrade).toContain("Closed Personal Trades");
+      expect(logsTrade).toContain("PROFIT");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

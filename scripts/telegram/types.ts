@@ -41,30 +41,30 @@ export interface BotCommandDeps {
   runEodFn?: () => Promise<Record<string, unknown>>;
   runPreCloseFn?: () => Promise<Record<string, unknown>>;
   runLiveKiteFn?: () => Promise<string>;
+  runLiveOrderFn?: (prompt: string) => Promise<string>;
   geminiFn?: typeof callGemini;
   fetchNewsFn?: typeof fetchStockNewsHeadlines;
 }
 
 export const BOT_COMMANDS = [
-  { command: "holdings", description: "Portfolio, P&L, cash margin, hold-guard & GTTs" },
-  { command: "arena", description: "3-metric sandbox: Breakout+AI vs Pullback vs Gemini" },
-  { command: "arenatrades", description: "Open & closed trades across 3-Metric Arena" },
-  { command: "scan", description: "Top breakout & near-breakout swing setups" },
+  { command: "listtrade", description: "My open holdings, Kite snapshot & hold-guard" },
+  { command: "buytrade", description: "IP-gated real CNC BUY ticket & confirmation" },
+  { command: "selltrade", description: "Hold-guard + IP-gated real CNC SELL confirmation" },
+  { command: "addtrade", description: "Log mobile BUY or SELL fill cleanly" },
+  { command: "logstrade", description: "My last 5 closed trades (Profit / Loss ₹)" },
+  { command: "arenatrade", description: "3-metric Arena open holdings & scores" },
+  { command: "logsarena", description: "Last 5 closed trades per Arena method (₹ P&L)" },
+  { command: "watch", description: "Watched prices (real+Arena unique syms) or set alert" },
+  { command: "unwatch", description: "Deactivate active alert: /unwatch SYMBOL" },
+  { command: "alerts", description: "Active & triggered BUY/SELL signals by method" },
+  { command: "scan", description: "Top breakout setups & market breadth" },
   { command: "explain", description: "AI + math breakdown: /explain SYMBOL" },
   { command: "ask", description: "Ask Gemini analyst: /ask QUESTION" },
-  { command: "ailog", description: "30-day AI A/B filter vs skipped shadow log" },
-  { command: "breadth", description: "NSE watchlist breadth & market regime" },
-  { command: "alerts", description: "List active & recently triggered price alerts" },
-  { command: "watch", description: "Set alert: /watch SYMBOL ABOVE PRICE [SL] [TGT]" },
-  { command: "unwatch", description: "Deactivate active alert: /unwatch SYMBOL" },
   { command: "size", description: "Size trade: /size SYMBOL ENTRY SL [TARGET]" },
   { command: "ltp", description: "Live price & DMA check: /ltp SYMBOL..." },
-  { command: "trades", description: "Recent open & closed trades in trade_log" },
-  { command: "logtrade", description: "Log fill: /logtrade BUY SYM QTY ENTRY SL TGT" },
-  { command: "closetrade", description: "Close open trade: /closetrade SYM EXIT_PRICE" },
-  { command: "journal", description: "Recent decision journal entries" },
+  { command: "journal", description: "Recent AI post-mortem lessons in journal" },
   { command: "status", description: "DuckDB, market hours, alerts, IP & battery" },
   { command: "preclose", description: "Run 15:05 pre-close exit/entry check now" },
-  { command: "eod", description: "Run EOD Bhavcopy ingest, scan & digest now" },
+  { command: "eod", description: "Run EOD Bhavcopy ingest, scan & Arena now" },
   { command: "help", description: "Show all bot commands & examples" },
 ] as const;

@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
 import {
   answerTelegramAnalystQuery,
+  buildDeterministicSwingTicket,
   formatAiShadowSummaryHtml,
   generateAndLogTradePostMortem,
 } from "../ai_analyst.ts";
-import { formatLocalIps, getLocalIpv4s, verifyStaticIp } from "../check_ip.ts";
+import { calculateZerodhaCncRoundTrip } from "../charges.ts";
+import { formatLocalIps, getLocalIpv4s, verifyStaticIp, type StaticIpCheckResult } from "../check_ip.ts";
 import {
   DEFAULT_AI_SHADOW_PATH,
   DEFAULT_ALERTS_PATH,
@@ -23,7 +26,7 @@ import { runEodPipeline } from "../eod_pipeline.ts";
 import { runEodScan } from "../eod_scan.ts";
 import { countTradingDaysHeld, evaluateHoldGuard, fetchOpenTrades } from "../hold_guard.ts";
 import { loadWatchlist } from "../ingest_eod.ts";
-import { loadAlerts, saveAlerts, upsertAlert } from "../manage_alerts.ts";
+import { loadAlerts, saveAlerts, upsertAlert, type AlertRule } from "../manage_alerts.ts";
 import { runPreClosePipeline } from "../preclose_pipeline.ts";
 import {
   formatSandboxSummaryHtml,
@@ -31,13 +34,16 @@ import {
   resetSandboxPortfolio,
 } from "../sandbox.ts";
 import {
+  formatArenaClosedLogsHtml,
   formatSandboxArenaHtml,
   formatSandboxArenaTradesHtml,
   getAllArenaOpenSymbols,
   getArenaOpenPositions,
+  loadSandboxArena,
   resetSandboxArena,
 } from "../sandbox_arena.ts";
 import { calculatePositionSize, countOpenPositions } from "../sizing.ts";
+import { STRATEGY_LABELS } from "../strategies/types.ts";
 import {
   escHtml,
   fmtInr,
@@ -50,12 +56,53 @@ import { isNseMarketHours } from "../watcher.ts";
 import { computeMarketBreadth } from "../../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
 import { queryJournal } from "../../.agents/skills/trader-memory-core/scripts/journal.ts";
 import {
+  executeLiveOrderViaAgy,
   queryLiveKiteViaAgy,
   readBatteryStatus,
   readKiteSnapshot,
   resolveLtpMap,
 } from "./system.ts";
 import { BOT_COMMANDS, type BotCommandDeps } from "./types.ts";
+
+interface PendingLiveOrder {
+  token: string;
+  side: "BUY" | "SELL";
+  symbol: string;
+  qty: number;
+  price: number;
+  stopLoss: number;
+  target: number;
+  prompt: string;
+  expiresAtMs: number;
+}
+
+const PENDING_ORDER_TTL_MS = 5 * 60 * 1000;
+const pendingOrders = new Map<string, PendingLiveOrder>();
+
+function pruneExpiredPendingOrders(nowMs: number = Date.now()): void {
+  for (const [k, v] of pendingOrders.entries()) {
+    if (v.expiresAtMs <= nowMs) pendingOrders.delete(k);
+  }
+}
+
+function createOrderToken(prefix: "B" | "S"): string {
+  pruneExpiredPendingOrders();
+  const suffix = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `${prefix}${suffix}`;
+}
+
+async function checkStaticIpSafe(deps: BotCommandDeps): Promise<StaticIpCheckResult> {
+  try {
+    return deps.verifyIpFn ? await deps.verifyIpFn() : await verifyStaticIp(undefined, true);
+  } catch (err) {
+    return {
+      ok: false,
+      status: "MISMATCH",
+      current_ip: `ERROR(${String(err).slice(0, 60)})`,
+      expected_ip: null,
+    };
+  }
+}
 
 async function handleHoldings(args: string[], deps: BotCommandDeps): Promise<string> {
   const dbPath = deps.dbPath ?? DEFAULT_DB_PATH;
@@ -158,7 +205,7 @@ function handleScan(deps: BotCommandDeps): string {
 
   const lines: string[] = [
     `<b>🔍 Swing EOD Scan</b> (${escHtml(breadth.as_of_date ?? "N/A")})`,
-    `Regime: <b>${escHtml(breadth.regime)}</b> | &gt;20DMA: ${breadth.pct_above_20dma}% | &gt;50DMA: ${breadth.pct_above_50dma}%`,
+    `Regime: <b>${escHtml(breadth.regime)}</b> | &gt;20DMA: ${breadth.pct_above_20dma}% | &gt;50DMA: ${breadth.pct_above_50dma}% | Adv/Dec: ${breadth.advancers}/${breadth.decliners}`,
   ];
 
   if (breadth.regime === "DEFENSIVE") {
@@ -214,41 +261,143 @@ function handleBreadth(deps: BotCommandDeps): string {
   ].join("\n");
 }
 
+function classifyAlertMethod(alert: AlertRule): { method: string; side: "BUY" | "SELL / STOP" } {
+  const notesUp = (alert.notes ?? "").toUpperCase();
+  if (alert.condition === "ABOVE") {
+    if (alert.source === "EOD_SCAN" || notesUp.includes("CONFIRMED_AI") || notesUp.includes("AI_WATCH") || notesUp.includes("NEAR_BREAKOUT")) {
+      return { method: "Track 1 Breakout+AI", side: "BUY" };
+    }
+    return { method: "Manual Watch", side: "BUY" };
+  }
+  if (alert.condition === "TARGET") {
+    return { method: "Target Watch", side: "SELL / STOP" };
+  }
+  return { method: "Stop-Loss Watch", side: "SELL / STOP" };
+}
+
 function handleAlerts(deps: BotCommandDeps): string {
   const all = loadAlerts(deps.alertsPath ?? DEFAULT_ALERTS_PATH);
   const active = all.filter((a) => a.status === "ACTIVE");
-  const triggered = all.filter((a) => a.status === "TRIGGERED").slice(-3);
+  const triggered = all.filter((a) => a.status === "TRIGGERED").slice(-5).reverse();
 
-  const lines = [`<b>🔔 Price Alerts</b> (${active.length} active)`];
+  const lines = [`<b>🔔 Signals &amp; Alerts by Method</b> (${active.length} active)`];
   if (active.length === 0) {
-    lines.push("No active alerts. Add one via: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>");
+    lines.push("No active price triggers. Add via: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>");
   } else {
     for (const a of active) {
+      const tag = classifyAlertMethod(a);
       const extras: string[] = [];
       if (a.stop_loss) extras.push(`SL ${fmtInr(a.stop_loss)}`);
       if (a.target) extras.push(`Tgt ${fmtInr(a.target)}`);
       if (a.notes) extras.push(escHtml(a.notes));
       lines.push(
-        `• <b>${escHtml(a.symbol)}</b> ${escHtml(a.condition)} <b>${fmtInr(a.price)}</b>` +
+        `• [<code>${escHtml(tag.method)}</code> → <b>${tag.side}</b>] <b>${escHtml(a.symbol)}</b> ${escHtml(a.condition)} <b>${fmtInr(a.price)}</b>` +
           (extras.length ? `\n  ${extras.join(" | ")}` : "")
       );
     }
   }
+
   if (triggered.length > 0) {
-    lines.push("\n<b>Recent Triggered:</b>");
+    lines.push("\n<b>⚡ Recent Price Triggers:</b>");
     for (const t of triggered) {
+      const tag = classifyAlertMethod(t);
       const when = t.triggered_at ? ` (${escHtml(formatIstDisplay(t.triggered_at))})` : "";
       lines.push(
-        `• ${escHtml(t.symbol)} ${escHtml(t.condition)} ${fmtInr(t.price)}${when}`
+        `• [<code>${escHtml(tag.method)}</code> → <b>${tag.side}</b>] <b>${escHtml(t.symbol)}</b> ${escHtml(t.condition)} ${fmtInr(t.price)}${when}`
       );
     }
   }
+
+  const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+  const arena = existsSync(arenaPath) ? loadSandboxArena(arenaPath) : null;
+  const arenaEvents: string[] = [];
+  if (arena) {
+    for (const key of ["breakout", "pullback", "gemini_research"] as const) {
+      const label = STRATEGY_LABELS[key];
+      const p = arena.tracks[key].portfolio;
+      for (const pos of p.open_positions) {
+        arenaEvents.push(
+          `• [<code>${escHtml(label)}</code> → <b>BUY</b>] <b>${escHtml(pos.symbol)}</b> @ ${fmtInr(pos.entry_price)} (${escHtml(pos.entry_date)})`
+        );
+      }
+      for (const c of p.closed_trades.slice(-2)) {
+        const via = c.exit_reason === "AI_SELL_TREND" ? `${label} Trend` : `${label} ${c.exit_reason}`;
+        arenaEvents.push(
+          `• [<code>${escHtml(via)}</code> → <b>SELL</b>] <b>${escHtml(c.symbol)}</b> @ ${fmtInr(c.exit_price)} (${fmtSignedInr(c.net_pnl_inr)}, ${escHtml(c.exit_date)})`
+        );
+      }
+    }
+  }
+  if (arenaEvents.length > 0) {
+    lines.push("\n<b>🏟️ Recent Arena Method Signals:</b>");
+    lines.push(...arenaEvents.slice(0, 8));
+  }
+
   return lines.join("\n");
 }
 
-function handleWatch(args: string[], deps: BotCommandDeps): string {
+async function handleWatch(args: string[], deps: BotCommandDeps): Promise<string> {
+  const alertsPath = deps.alertsPath ?? DEFAULT_ALERTS_PATH;
+  const dbPath = deps.dbPath ?? DEFAULT_DB_PATH;
+  const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+
+  if (args.length === 0) {
+    const db = new DuckDBClient(dbPath);
+    db.initSchema();
+    const realOpen = fetchOpenTrades(db);
+    const arena = existsSync(arenaPath) ? loadSandboxArena(arenaPath) : null;
+    const activeAlerts = loadAlerts(alertsPath).filter((a) => a.status === "ACTIVE");
+
+    const watchNotesBySym = new Map<string, string[]>();
+    const addNote = (rawSym: string, note: string) => {
+      const sym = normalizeNseSymbol(rawSym);
+      const list = watchNotesBySym.get(sym) ?? [];
+      list.push(note);
+      watchNotesBySym.set(sym, list);
+    };
+
+    for (const t of realOpen) {
+      addNote(t.symbol, `Real OPEN (SL ${fmtInr(t.stop_loss)}, Tgt ${fmtInr(t.target)})`);
+    }
+    if (arena) {
+      for (const key of ["breakout", "pullback", "gemini_research"] as const) {
+        const label = STRATEGY_LABELS[key];
+        for (const pos of arena.tracks[key].portfolio.open_positions) {
+          addNote(pos.symbol, `${label} (SL ${fmtInr(pos.stop_loss)}, Tgt ${fmtInr(pos.target)})`);
+        }
+      }
+    }
+    for (const a of activeAlerts) {
+      addNote(a.symbol, `Alert ${a.condition} ${fmtInr(a.price)}`);
+    }
+
+    const uniqueSyms = Array.from(watchNotesBySym.keys());
+    if (uniqueSyms.length === 0) {
+      return (
+        "<b>👀 Watched Prices (0 unique symbols)</b>\n" +
+        "No open Real/Arena positions or active alerts right now.\n" +
+        "Add manual watch: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>"
+      );
+    }
+
+    const ltpMap = await resolveLtpMap(uniqueSyms, deps);
+    const lines = [`<b>👀 Watched Unique Symbols</b> (${uniqueSyms.length} across Real + Arena + Alerts)`];
+    for (const sym of uniqueSyms) {
+      const ltp = ltpMap[sym];
+      const rules = (watchNotesBySym.get(sym) ?? []).map((n) => escHtml(n)).join(" | ");
+      lines.push(
+        `• <b>${escHtml(sym)}</b> (${ltp !== undefined ? fmtInr(ltp) : "LTP N/A"})\n  ${rules}`
+      );
+    }
+    return lines.join("\n");
+  }
+
   if (args.length < 3) {
-    return "Usage: <code>/watch SYMBOL ABOVE|BELOW|STOP_LOSS|TARGET PRICE [SL] [TARGET]</code>\nExample: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>";
+    return (
+      "Usage: <code>/watch</code> (list real+Arena unique watched prices)\n" +
+      "Or: <code>/watch SYMBOL ABOVE|BELOW|STOP_LOSS|TARGET PRICE [SL] [TARGET]</code>\n" +
+      "Example: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>"
+    );
   }
   const [rawSym, rawCond, rawPrice, rawSl, rawTgt] = args;
   const price = Number(rawPrice);
@@ -263,7 +412,7 @@ function handleWatch(args: string[], deps: BotCommandDeps): string {
     target: target !== null && Number.isFinite(target) ? target : null,
     notes: "Added via Telegram",
     source: "MANUAL",
-    alertsPath: deps.alertsPath ?? DEFAULT_ALERTS_PATH,
+    alertsPath,
   });
 
   return [
@@ -418,14 +567,75 @@ function handleTrades(deps: BotCommandDeps): string {
   return lines.join("\n");
 }
 
+function parseClosedNotesPnl(notes: string): {
+  exitPriceStr: string;
+  pnl: number | null;
+  rMultStr: string | null;
+} {
+  const exitMatch = notes.match(/(?:Exit ₹|@ )(\d+(?:\.\d+)?)/i);
+  const netMatch = notes.match(/Net ([+-])₹(\d+(?:\.\d+)?)/i);
+  const legacyMatch = notes.match(/PnL\s*([+-]?\d+(?:\.\d+)?)/i);
+  const rMatch = notes.match(/([+-]?\d+(?:\.\d+)?)R/i);
+
+  let pnl: number | null = null;
+  if (netMatch) {
+    pnl = Number(netMatch[2]) * (netMatch[1] === "-" ? -1 : 1);
+  } else if (legacyMatch) {
+    pnl = Number(legacyMatch[1]);
+  }
+  return {
+    exitPriceStr: exitMatch ? `₹${Number(exitMatch[1]).toFixed(2)}` : "N/A",
+    pnl: pnl !== null && Number.isFinite(pnl) ? round2(pnl) : null,
+    rMultStr: rMatch ? `${Number(rMatch[1]) >= 0 ? "+" : ""}${Number(rMatch[1]).toFixed(2)}R` : null,
+  };
+}
+
+function handleLogsTrade(deps: BotCommandDeps, limit: number = 5): string {
+  const db = new DuckDBClient(deps.dbPath ?? DEFAULT_DB_PATH);
+  db.initSchema();
+  const rows = db.query<{
+    trade_id: string;
+    symbol: string;
+    qty: number;
+    entry_price: number;
+    notes: string;
+    updated_at: string;
+  }>(
+    `SELECT trade_id, symbol, qty, entry_price, COALESCE(notes, '') AS notes, CAST(updated_at AS VARCHAR) AS updated_at ` +
+      `FROM trade_log WHERE status = 'CLOSED' ORDER BY updated_at DESC LIMIT ${Math.max(1, Math.trunc(limit))};`
+  );
+
+  if (rows.length === 0) {
+    return (
+      "<b>📒 Closed Personal Trades (0)</b>\n" +
+      "No closed real trades yet. Log a mobile sell via <code>/addtrade SELL SYM EXIT_PRICE</code>."
+    );
+  }
+
+  const lines = [`<b>📒 Closed Personal Trades</b> (last ${rows.length})`];
+  for (const r of rows) {
+    const parsed = parseClosedNotesPnl(String(r.notes));
+    const pnlText =
+      parsed.pnl !== null
+        ? `<code>${parsed.pnl >= 0 ? "PROFIT" : "LOSS"}</code> <b>${fmtSignedInr(parsed.pnl)}</b>`
+        : "<code>CLOSED</code>";
+    lines.push(
+      `• ${pnlText} | <b>${escHtml(r.symbol)}</b> ${r.qty} @ ${fmtInr(Number(r.entry_price))} → ${parsed.exitPriceStr}` +
+        (parsed.rMultStr ? ` (${parsed.rMultStr})` : "") +
+        `\n  ${escHtml(String(r.updated_at).slice(0, 16))}`
+    );
+  }
+  return lines.join("\n");
+}
+
 function handleLogTrade(args: string[], deps: BotCommandDeps): string {
   if (args.length < 6) {
-    return "Usage: <code>/logtrade BUY SYMBOL QTY ENTRY SL TARGET</code>\nExample: <code>/logtrade BUY SBIN 5 500 480 550</code>";
+    return "Usage: <code>/addtrade BUY SYMBOL QTY ENTRY SL TARGET</code>\nExample: <code>/addtrade BUY SBIN 5 500 480 550</code>";
   }
   const [rawSide, rawSym, rawQty, rawEntry, rawSl, rawTgt] = args;
   const side = rawSide.trim().toUpperCase();
   if (side !== "BUY") {
-    return "Only CNC BUY entries are supported via /logtrade (use /closetrade to close).";
+    return "Use <code>/addtrade BUY ...</code> to open or <code>/addtrade SELL SYMBOL EXIT_PRICE</code> to close.";
   }
   const symbol = normalizeNseSymbol(rawSym);
   const qty = Math.trunc(Number(rawQty));
@@ -442,7 +652,7 @@ function handleLogTrade(args: string[], deps: BotCommandDeps): string {
   const ts = getIstParts().iso.replace("T", " ").slice(0, 19);
   db.execute(
     `INSERT INTO trade_log (trade_id, symbol, side, qty, entry_price, stop_loss, target, status, notes, updated_at) VALUES ` +
-      `(${sqlLiteral(tradeId)}, ${sqlLiteral(symbol)}, 'BUY', ${qty}, ${entry}, ${sl}, ${target}, 'OPEN', 'Logged via Telegram', TIMESTAMP ${sqlLiteral(ts)});`
+      `(${sqlLiteral(tradeId)}, ${sqlLiteral(symbol)}, 'BUY', ${qty}, ${entry}, ${sl}, ${target}, 'OPEN', 'Mobile BUY via Telegram', TIMESTAMP ${sqlLiteral(ts)});`
   );
 
   return [
@@ -454,7 +664,7 @@ function handleLogTrade(args: string[], deps: BotCommandDeps): string {
 
 async function handleCloseTrade(args: string[], deps: BotCommandDeps): Promise<string> {
   if (args.length < 2) {
-    return "Usage: <code>/closetrade SYMBOL EXIT_PRICE</code>\nExample: <code>/closetrade SBIN 550</code>";
+    return "Usage: <code>/addtrade SELL SYMBOL EXIT_PRICE</code>\nExample: <code>/addtrade SELL SBIN 550</code>";
   }
   const symbol = normalizeNseSymbol(args[0]);
   const exitPrice = Number(args[1]);
@@ -470,19 +680,21 @@ async function handleCloseTrade(args: string[], deps: BotCommandDeps): Promise<s
   }
 
   const pos = open[0];
-  const pnl = pos.qty * (exitPrice - pos.entry_price);
-  const rMult =
-    pos.entry_price > pos.stop_loss
-      ? (exitPrice - pos.entry_price) / (pos.entry_price - pos.stop_loss)
-      : 0;
+  const grossPnl = round2(pos.qty * (exitPrice - pos.entry_price));
+  const fees = calculateZerodhaCncRoundTrip(pos.qty * pos.entry_price, pos.qty * exitPrice).total_charges_inr;
+  const netPnl = round2(grossPnl - fees);
+  const risk = Math.max(0.01, (pos.entry_price - pos.stop_loss) * pos.qty);
+  const rMult = round2(pos.entry_price > pos.stop_loss ? netPnl / risk : 0);
   const exitDate = deps.asOfDate ?? getIstParts().date;
   const daysHeld = countTradingDaysHeld(pos.entry_date, exitDate);
   const breadth = computeMarketBreadth(db);
   const ts = getIstParts().iso.replace("T", " ").slice(0, 19);
+  const summaryNote =
+    `Exit ₹${exitPrice.toFixed(2)} | Net ${fmtSignedInr(netPnl)} | Gross ${fmtSignedInr(grossPnl)} | ` +
+    `Fees ₹${fees.toFixed(2)} | ${rMult.toFixed(2)}R | Mobile SELL`;
+
   db.execute(
-    `UPDATE trade_log SET status = 'CLOSED', notes = ${sqlLiteral(
-      `Closed via Telegram @ ${exitPrice.toFixed(2)} (PnL ${pnl.toFixed(2)}, ${rMult.toFixed(2)}R)`
-    )}, updated_at = TIMESTAMP ${sqlLiteral(ts)} WHERE trade_id = ${sqlLiteral(pos.trade_id)};`
+    `UPDATE trade_log SET status = 'CLOSED', notes = ${sqlLiteral(summaryNote)}, updated_at = TIMESTAMP ${sqlLiteral(ts)} WHERE trade_id = ${sqlLiteral(pos.trade_id)};`
   );
 
   const pmEntry = await generateAndLogTradePostMortem({
@@ -493,8 +705,8 @@ async function handleCloseTrade(args: string[], deps: BotCommandDeps): Promise<s
     exitDate,
     entryPrice: pos.entry_price,
     exitPrice,
-    netPnlInr: pnl,
-    rMultiple: round2(rMult),
+    netPnlInr: netPnl,
+    rMultiple: rMult,
     daysHeld,
     exitReason: "MANUAL_EXIT",
     regime: breadth.regime,
@@ -504,11 +716,265 @@ async function handleCloseTrade(args: string[], deps: BotCommandDeps): Promise<s
       : deps.geminiFn,
   });
 
+  const tag = netPnl >= 0 ? "PROFIT" : "LOSS";
   return [
     `<b>✅ Trade Closed (${escHtml(pos.symbol)})</b>`,
     `Qty: ${pos.qty} | Entry: ${fmtInr(pos.entry_price)} → Exit: ${fmtInr(exitPrice)}`,
-    `Realized P&amp;L: <b>${fmtSignedInr(pnl)}</b> (${rMult >= 0 ? "+" : ""}${rMult.toFixed(2)}R)`,
+    `Result: <code>${tag}</code> <b>${fmtSignedInr(netPnl)}</b> (Gross ${fmtSignedInr(grossPnl)}, Fees ₹${fees.toFixed(2)}, ${rMult >= 0 ? "+" : ""}${rMult.toFixed(2)}R)`,
     `<i>📓 Post-mortem logged to journal.yaml (${escHtml(pmEntry.decision)}).</i>`,
+  ].join("\n");
+}
+
+async function handleAddTrade(args: string[], deps: BotCommandDeps): Promise<string> {
+  const side = args[0]?.trim().toUpperCase();
+  if (side === "BUY") {
+    return handleLogTrade(args, deps);
+  }
+  if (side === "SELL") {
+    return handleCloseTrade(args.slice(1), deps);
+  }
+  return (
+    "Usage:\n" +
+    "• <code>/addtrade BUY SYMBOL QTY ENTRY SL TARGET</code>\n" +
+    "• <code>/addtrade SELL SYMBOL EXIT_PRICE</code>\n" +
+    "Example: <code>/addtrade BUY SBIN 5 500 480 550</code>"
+  );
+}
+
+async function handleBuyTrade(args: string[], deps: BotCommandDeps): Promise<string> {
+  if (args.length === 0) {
+    return (
+      "Usage:\n" +
+      "• <code>/buytrade SYMBOL [ENTRY SL TARGET]</code>\n" +
+      "• <code>/buytrade confirm TOKEN</code>\n" +
+      "Example: <code>/buytrade SBIN</code> or <code>/buytrade SBIN 500 480 550</code>"
+    );
+  }
+
+  const sub = args[0].trim().toLowerCase();
+  if (sub === "cancel" && args[1]) {
+    const tok = args[1].trim().toUpperCase();
+    return pendingOrders.delete(tok)
+      ? `🛑 Cancelled pending BUY confirmation <code>${escHtml(tok)}</code>.`
+      : `No pending order token <code>${escHtml(tok)}</code> found.`;
+  }
+  if (sub === "confirm" && args[1]) {
+    pruneExpiredPendingOrders();
+    const tok = args[1].trim().toUpperCase();
+    const pending = pendingOrders.get(tok);
+    if (!pending || pending.side !== "BUY") {
+      return `Pending BUY token <code>${escHtml(tok)}</code> not found or expired (5m TTL). Run <code>/buytrade SYMBOL</code> again.`;
+    }
+    const ip = await checkStaticIpSafe(deps);
+    if (!ip.ok) {
+      pendingOrders.delete(tok);
+      return (
+        `⚠️ <b>Static IP Mismatch</b> (<code>${escHtml(ip.current_ip)}</code>)\n` +
+        `Blocked live Kite order for <b>${escHtml(pending.symbol)}</b>. Place manually on Kite mobile and log via:\n` +
+        `<code>/addtrade BUY ${escHtml(pending.symbol.replace(/\.NS$/, ""))} ${pending.qty} ${pending.price} ${pending.stopLoss} ${pending.target}</code>`
+      );
+    }
+    pendingOrders.delete(tok);
+    const out = deps.runLiveOrderFn
+      ? await deps.runLiveOrderFn(pending.prompt)
+      : await executeLiveOrderViaAgy(pending.prompt);
+    return `<b>🟢 Live BUY Execution (${escHtml(pending.symbol)})</b>\n<pre>${escHtml(out)}</pre>`;
+  }
+
+  const symbol = normalizeNseSymbol(args[0]);
+  const db = new DuckDBClient(deps.dbPath ?? DEFAULT_DB_PATH);
+  db.initSchema();
+  const openCount = countOpenPositions(db);
+  const snapshot = readKiteSnapshot(deps.kiteSnapshotPath ?? DEFAULT_KITE_SNAPSHOT_PATH);
+  const availableCashInr = snapshot?.available_cash_inr ?? TOTAL_CAPITAL_INR;
+
+  let entryPrice: number;
+  let stopLoss: number;
+  let target: number | null;
+  if (args.length >= 3) {
+    entryPrice = Number(args[1]);
+    stopLoss = Number(args[2]);
+    target = args[3] !== undefined ? Number(args[3]) : round2(entryPrice + 2.6 * (entryPrice - stopLoss));
+  } else {
+    const candles = loadCandlesBySymbol(db, [symbol]).get(symbol) ?? [];
+    const ltpMap = await resolveLtpMap([symbol], deps);
+    const liveLtp = ltpMap[symbol];
+    const ticket = buildDeterministicSwingTicket({
+      symbol,
+      candles,
+      openPositionsCount: openCount,
+      availableCashInr,
+    });
+    if (!ticket) {
+      return `Insufficient candle history for <b>${escHtml(symbol)}</b>. Pass explicit levels: <code>/buytrade ${escHtml(symbol.replace(/\.NS$/, ""))} ENTRY SL TARGET</code>`;
+    }
+    entryPrice = liveLtp ?? ticket.close;
+    stopLoss = ticket.stop_loss;
+    const riskPerShare = entryPrice - stopLoss;
+    target = riskPerShare > 0 ? round2(entryPrice + 2.6 * riskPerShare) : ticket.target;
+  }
+
+  if (!Number.isFinite(entryPrice) || !Number.isFinite(stopLoss) || entryPrice <= 0) {
+    return "Invalid entry or stop-loss price.";
+  }
+
+  const sizing = calculatePositionSize({
+    symbol,
+    entryPrice,
+    stopLoss,
+    target,
+    openPositionsCount: openCount,
+    availableCashInr,
+  });
+  if (!sizing.approved) {
+    return `<b>❌ BUY Rejected (${escHtml(symbol)})</b>\n${escHtml(sizing.reason)}`;
+  }
+
+  const ip = await checkStaticIpSafe(deps);
+  const finalTarget = sizing.target ?? round2(entryPrice + 2.6 * (entryPrice - stopLoss));
+  if (!ip.ok) {
+    return [
+      `⚠️ <b>Static IP Mismatch — Phone BUY Ticket</b>`,
+      `Action: <b>BUY ${escHtml(symbol)}</b> (${sizing.qty} CNC) @ <b>${fmtInr(sizing.entry_price)}</b>`,
+      `GTT SL: ${fmtInr(sizing.stop_loss)} | GTT Target: ${fmtInr(finalTarget)} (Net 1:${sizing.net_risk_reward_ratio?.toFixed(2) ?? "-"})`,
+      `Max Risk: <b>${fmtInr(sizing.max_risk_inr)}</b> | Est. Fees: ~${fmtInr(sizing.estimated_charges_inr)}`,
+      `IP Check: <code>${escHtml(ip.current_ip)}</code> != <code>${escHtml(ip.expected_ip ?? "UNSET")}</code>`,
+      `Place on Kite mobile and record fill:\n<code>/addtrade BUY ${escHtml(symbol.replace(/\.NS$/, ""))} ${sizing.qty} ${sizing.entry_price} ${sizing.stop_loss} ${finalTarget}</code>`,
+    ].join("\n");
+  }
+
+  const token = createOrderToken("B");
+  const prompt =
+    `User confirmed real CNC BUY from Telegram: ${symbol}, qty=${sizing.qty}, limit_price=${sizing.entry_price}, ` +
+    `stop_loss=${sizing.stop_loss}, target=${finalTarget}. ` +
+    `First run bun run scripts/check_ip.ts --strict; if mismatch STOP immediately. ` +
+    `If static IP matches, verify Kite cash margin & open positions via Kite MCP, place CNC limit BUY + GTT stop-loss/target, ` +
+    `verify in orders/holdings, and return exact order status.`;
+
+  pendingOrders.set(token, {
+    token,
+    side: "BUY",
+    symbol,
+    qty: sizing.qty,
+    price: sizing.entry_price,
+    stopLoss: sizing.stop_loss,
+    target: finalTarget,
+    prompt,
+    expiresAtMs: Date.now() + PENDING_ORDER_TTL_MS,
+  });
+
+  return [
+    `✅ <b>Static IP Connected — CONFIRMATION REQUIRED (BUY)</b>`,
+    `Symbol: <b>${escHtml(symbol)}</b> | Qty: <b>${sizing.qty}</b> CNC @ <b>${fmtInr(sizing.entry_price)}</b>`,
+    `GTT SL: ${fmtInr(sizing.stop_loss)} | GTT Target: ${fmtInr(finalTarget)} (Net 1:${sizing.net_risk_reward_ratio?.toFixed(2) ?? "-"})`,
+    `Max Risk: <b>${fmtInr(sizing.max_risk_inr)}</b> | Est. Fees: ~${fmtInr(sizing.estimated_charges_inr)}`,
+    `\nReply within 5 mins to execute via Kite MCP:\n<code>/buytrade confirm ${token}</code>\nOr cancel: <code>/buytrade cancel ${token}</code>`,
+  ].join("\n");
+}
+
+async function handleSellTrade(args: string[], deps: BotCommandDeps): Promise<string> {
+  if (args.length === 0) {
+    return (
+      "Usage:\n" +
+      "• <code>/selltrade SYMBOL [EXIT_PRICE]</code>\n" +
+      "• <code>/selltrade confirm TOKEN</code>\n" +
+      "Example: <code>/selltrade SBIN</code>"
+    );
+  }
+
+  const sub = args[0].trim().toLowerCase();
+  if (sub === "cancel" && args[1]) {
+    const tok = args[1].trim().toUpperCase();
+    return pendingOrders.delete(tok)
+      ? `🛑 Cancelled pending SELL confirmation <code>${escHtml(tok)}</code>.`
+      : `No pending order token <code>${escHtml(tok)}</code> found.`;
+  }
+  if (sub === "confirm" && args[1]) {
+    pruneExpiredPendingOrders();
+    const tok = args[1].trim().toUpperCase();
+    const pending = pendingOrders.get(tok);
+    if (!pending || pending.side !== "SELL") {
+      return `Pending SELL token <code>${escHtml(tok)}</code> not found or expired (5m TTL). Run <code>/selltrade SYMBOL</code> again.`;
+    }
+    const ip = await checkStaticIpSafe(deps);
+    if (!ip.ok) {
+      pendingOrders.delete(tok);
+      return (
+        `⚠️ <b>Static IP Mismatch</b> (<code>${escHtml(ip.current_ip)}</code>)\n` +
+        `Blocked live Kite order for <b>${escHtml(pending.symbol)}</b>. Sell on Kite mobile and log via:\n` +
+        `<code>/addtrade SELL ${escHtml(pending.symbol.replace(/\.NS$/, ""))} ${pending.price}</code>`
+      );
+    }
+    pendingOrders.delete(tok);
+    const out = deps.runLiveOrderFn
+      ? await deps.runLiveOrderFn(pending.prompt)
+      : await executeLiveOrderViaAgy(pending.prompt);
+    return `<b>🔴 Live SELL Execution (${escHtml(pending.symbol)})</b>\n<pre>${escHtml(out)}</pre>`;
+  }
+
+  const symbol = normalizeNseSymbol(args[0]);
+  const db = new DuckDBClient(deps.dbPath ?? DEFAULT_DB_PATH);
+  db.initSchema();
+  const open = fetchOpenTrades(db).filter((t) => t.symbol === symbol);
+  if (open.length === 0) {
+    return `No OPEN real position found for <b>${escHtml(symbol)}</b>.`;
+  }
+  const pos = open[0];
+  const explicitPx = args[1] !== undefined ? Number(args[1]) : null;
+  const ltpMap =
+    explicitPx !== null && Number.isFinite(explicitPx) && explicitPx > 0
+      ? { [symbol]: explicitPx }
+      : await resolveLtpMap([symbol], deps);
+  const ltp = ltpMap[symbol] ?? pos.entry_price;
+
+  const asOfDate = deps.asOfDate ?? getIstParts().date;
+  const guard = evaluateHoldGuard(pos, ltp, asOfDate);
+  if (guard.action === "HOLD_MIN_WINDOW") {
+    return [
+      `🛡️ <b>Blocked by 3-Day Min Hold Guard (${escHtml(symbol)})</b>`,
+      `Held: <b>${guard.trading_days_held}/3</b> trading days | LTP ${fmtInr(ltp)} &gt; SL ${fmtInr(pos.stop_loss)}`,
+      escHtml(guard.reason),
+    ].join("\n");
+  }
+
+  const gross = round2((ltp - pos.entry_price) * pos.qty);
+  const fees = calculateZerodhaCncRoundTrip(pos.qty * pos.entry_price, pos.qty * ltp).total_charges_inr;
+  const estNet = round2(gross - fees);
+  const ip = await checkStaticIpSafe(deps);
+  if (!ip.ok) {
+    return [
+      `⚠️ <b>Static IP Mismatch — Phone SELL Ticket</b>`,
+      `Action: <b>SELL ${escHtml(symbol)}</b> (${pos.qty} CNC) @ ~<b>${fmtInr(ltp)}</b>`,
+      `Est. Net P&amp;L: <b>${fmtSignedInr(estNet)}</b> (Fees ₹${fees.toFixed(2)}, ${guard.trading_days_held}d) [<code>${escHtml(guard.action)}</code>]`,
+      `IP Check: <code>${escHtml(ip.current_ip)}</code> != <code>${escHtml(ip.expected_ip ?? "UNSET")}</code>`,
+      `Sell on Kite mobile and record fill:\n<code>/addtrade SELL ${escHtml(symbol.replace(/\.NS$/, ""))} ${ltp.toFixed(2)}</code>`,
+    ].join("\n");
+  }
+
+  const token = createOrderToken("S");
+  const prompt =
+    `User confirmed real CNC SELL from Telegram: ${symbol}, qty=${pos.qty}, target_limit=${ltp.toFixed(2)}, hold_action=${guard.action}. ` +
+    `First run bun run scripts/check_ip.ts --strict; if mismatch STOP immediately. ` +
+    `If static IP matches, verify Demat holdings via Kite MCP, place CNC SELL order (and cancel leftover GTTs for ${symbol}), ` +
+    `verify execution in orders/holdings, and return exact order status.`;
+
+  pendingOrders.set(token, {
+    token,
+    side: "SELL",
+    symbol,
+    qty: pos.qty,
+    price: round2(ltp),
+    stopLoss: pos.stop_loss,
+    target: pos.target,
+    prompt,
+    expiresAtMs: Date.now() + PENDING_ORDER_TTL_MS,
+  });
+
+  return [
+    `✅ <b>Static IP Connected — CONFIRMATION REQUIRED (SELL)</b>`,
+    `Symbol: <b>${escHtml(symbol)}</b> | Qty: <b>${pos.qty}</b> CNC @ ~<b>${fmtInr(ltp)}</b>`,
+    `Est. Net P&amp;L: <b>${fmtSignedInr(estNet)}</b> (Held ${guard.trading_days_held}d) [<code>${escHtml(guard.action)}</code>]`,
+    `\nReply within 5 mins to execute via Kite MCP:\n<code>/selltrade confirm ${token}</code>\nOr cancel: <code>/selltrade cancel ${token}</code>`,
   ].join("\n");
 }
 
@@ -672,12 +1138,11 @@ function handleHelp(): string {
   }
   lines.push(
     "\n<b>Examples:</b>\n" +
-      "<code>/holdings</code> (fast local + snapshot)\n" +
-      "<code>/explain SBIN</code> (candlesticks + sizing + AI)\n" +
-      "<code>/ask should I enter AXISBANK today?</code>\n" +
-      "<code>/ailog</code> (AI A/B shadow scorecard)\n" +
-      "<code>/watch RELIANCE ABOVE 1340 1280 1510</code>\n" +
-      "<code>/size SBIN 500 480 550</code>"
+      "<code>/listtrade</code> (my holdings + Kite snapshot)\n" +
+      "<code>/buytrade SBIN</code> | <code>/selltrade SBIN</code>\n" +
+      "<code>/addtrade BUY SBIN 5 500 480 550</code>\n" +
+      "<code>/arenatrade</code> | <code>/logsarena</code> | <code>/logstrade</code>\n" +
+      "<code>/watch</code> (all watched unique syms) | <code>/alerts</code>"
   );
   return lines.join("\n");
 }
@@ -688,7 +1153,7 @@ export async function handleTelegramCommand(
 ): Promise<string> {
   const trimmed = rawText.trim();
   if (!trimmed.startsWith("/")) {
-    return "Send a command like <code>/holdings</code>, <code>/scan</code>, <code>/alerts</code>, or <code>/help</code>.";
+    return "Send a command like <code>/listtrade</code>, <code>/arenatrade</code>, <code>/watch</code>, or <code>/help</code>.";
   }
 
   const parts = trimmed.split(/\s+/);
@@ -699,10 +1164,34 @@ export async function handleTelegramCommand(
     case "start":
     case "help":
       return handleHelp();
+    case "listtrade":
     case "holdings":
     case "portfolio":
     case "h":
       return handleHoldings(args, deps);
+    case "buytrade":
+      return handleBuyTrade(args, deps);
+    case "selltrade":
+      return handleSellTrade(args, deps);
+    case "addtrade":
+      return handleAddTrade(args, deps);
+    case "logstrade":
+      return handleLogsTrade(deps, 5);
+    case "arenatrade":
+    case "arena": {
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const syms = getAllArenaOpenSymbols(arenaPath);
+      const ltpMap = await resolveLtpMap(syms, deps);
+      return formatSandboxArenaHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
+    }
+    case "logsarena":
+      return formatArenaClosedLogsHtml(deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH, 5);
+    case "arenatrades": {
+      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
+      const syms = getAllArenaOpenSymbols(arenaPath);
+      const ltpMap = await resolveLtpMap(syms, deps);
+      return formatSandboxArenaTradesHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
+    }
     case "sandbox":
     case "sbx": {
       if (deps.sandboxPath) {
@@ -731,27 +1220,12 @@ export async function handleTelegramCommand(
         }
         return lines.join("\n");
       }
-      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
-      const syms = getAllArenaOpenSymbols(arenaPath);
-      const ltpMap = await resolveLtpMap(syms, deps);
-      return formatSandboxArenaTradesHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
+      return formatArenaClosedLogsHtml(deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH, 5);
     }
     case "sandboxreset": {
       const sbxPath = deps.sandboxPath ?? DEFAULT_SANDBOX_PATH;
       const fresh = resetSandboxPortfolio(sbxPath);
       return `<b>🔄 Sandbox Reset</b>\nCapital reset to <b>${fmtInr(fresh.starting_capital_inr)}</b> (0 open, 0 closed).`;
-    }
-    case "arena": {
-      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
-      const syms = getAllArenaOpenSymbols(arenaPath);
-      const ltpMap = await resolveLtpMap(syms, deps);
-      return formatSandboxArenaHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
-    }
-    case "arenatrades": {
-      const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
-      const syms = getAllArenaOpenSymbols(arenaPath);
-      const ltpMap = await resolveLtpMap(syms, deps);
-      return formatSandboxArenaTradesHtml(ltpMap, deps.asOfDate ?? getIstParts().date, arenaPath);
     }
     case "arenareset": {
       const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
@@ -793,7 +1267,7 @@ export async function handleTelegramCommand(
     case "trades":
       return handleTrades(deps);
     case "logtrade":
-      return handleLogTrade(args, deps);
+      return handleLogTrade(["BUY", ...args.filter((a) => a.toUpperCase() !== "BUY")], deps);
     case "closetrade":
       return handleCloseTrade(args, deps);
     case "journal":

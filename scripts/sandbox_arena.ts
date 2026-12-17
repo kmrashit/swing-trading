@@ -425,46 +425,63 @@ export function runArenaBreakoutIntradayCycle(params: {
   enabledStrategies?: readonly StrategyId[] | string;
 }): {
   closed_trades: SandboxClosedTrade[];
+  closed_by_track: Record<ArenaTrackKey, SandboxClosedTrade[]>;
   opened_positions: SandboxOpenPosition[];
   arena: SandboxArena;
 } {
   const arenaPath = params.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const asOfDate = params.asOfDate ?? getIstParts().date;
   const arena = loadSandboxArena(arenaPath);
-  if (!isStrategyEnabled("breakout", params.enabledStrategies)) {
-    return { closed_trades: [], opened_positions: [], arena };
-  }
+  const closedByTrack = emptyClosedByTrack();
+  const allClosed: SandboxClosedTrade[] = [];
+  let changed = false;
 
-  const trackState = arena.tracks.breakout;
-  const exitRes = evaluatePortfolioExits(trackState.portfolio, {
-    ltpMap: params.ltpMap,
-    asOfDate,
-  });
-
-  const openedPositions: SandboxOpenPosition[] = [];
-  for (const entry of params.entries ?? []) {
-    if (trackState.portfolio.open_positions.length >= MAX_OPEN_POSITIONS) break;
-    const openRes = openPositionInPortfolio(trackState.portfolio, {
-      symbol: entry.symbol,
-      entryPrice: entry.entryPrice,
-      stopLoss: entry.stopLoss,
-      target: entry.target,
-      entryDate: asOfDate,
-      notes: entry.notes,
+  for (const key of ["breakout", "pullback", "gemini_research"] as const) {
+    if (!isStrategyEnabled(key, params.enabledStrategies)) continue;
+    const trackState = arena.tracks[key];
+    const exitRes = evaluatePortfolioExits(trackState.portfolio, {
       ltpMap: params.ltpMap,
+      asOfDate,
     });
-    if (openRes.opened && openRes.position) {
-      openedPositions.push(openRes.position);
+    if (exitRes.closed_trades.length > 0) {
+      closedByTrack[key] = exitRes.closed_trades;
+      allClosed.push(...exitRes.closed_trades);
+      updateTrackEquityAndDrawdown(trackState, params.ltpMap, asOfDate);
+      changed = true;
     }
   }
 
-  if (exitRes.closed_trades.length > 0 || openedPositions.length > 0) {
-    updateTrackEquityAndDrawdown(trackState, params.ltpMap, asOfDate);
+  const openedPositions: SandboxOpenPosition[] = [];
+  if (isStrategyEnabled("breakout", params.enabledStrategies)) {
+    const trackState = arena.tracks.breakout;
+    for (const entry of params.entries ?? []) {
+      if (trackState.portfolio.open_positions.length >= MAX_OPEN_POSITIONS) break;
+      const openRes = openPositionInPortfolio(trackState.portfolio, {
+        symbol: entry.symbol,
+        entryPrice: entry.entryPrice,
+        stopLoss: entry.stopLoss,
+        target: entry.target,
+        entryDate: asOfDate,
+        notes: entry.notes,
+        ltpMap: params.ltpMap,
+      });
+      if (openRes.opened && openRes.position) {
+        openedPositions.push(openRes.position);
+      }
+    }
+    if (openedPositions.length > 0) {
+      updateTrackEquityAndDrawdown(trackState, params.ltpMap, asOfDate);
+      changed = true;
+    }
+  }
+
+  if (changed) {
     saveSandboxArena(arena, arenaPath);
   }
 
   return {
-    closed_trades: exitRes.closed_trades,
+    closed_trades: allClosed,
+    closed_by_track: closedByTrack,
     opened_positions: openedPositions,
     arena,
   };
@@ -529,7 +546,7 @@ export async function runSandboxArenaPreCloseCycle(params: {
   };
 }
 
-/** Formats the 3-metric Sandbox Arena comparison & Gemini reliability scorecard for Telegram. */
+/** Formats the 3-metric Sandbox Arena comparison, open holdings per track, and Gemini reliability scorecard. */
 export function formatSandboxArenaHtml(
   ltpMap: Record<string, number> = {},
   asOfDate: string = getIstParts().date,
@@ -544,17 +561,37 @@ export function formatSandboxArenaHtml(
   ].sort((a, b) => b.equity_inr - a.equity_inr);
 
   const lines = [
-    `<b>🏟️ 3-Metric Sandbox Arena</b> (${escHtml(asOfDate)})`,
+    `<b>🏟️ 3-Metric Arena Holdings &amp; Scores</b> (${escHtml(asOfDate)})`,
     `<i>₹5,000 each | Exact Zerodha CNC fees | 3–15d hold</i>`,
   ];
 
   for (const m of ordered) {
-    const openSyms = arena.tracks[m.track].portfolio.open_positions.map((p) => p.symbol);
-    const openNote = openSyms.length > 0 ? ` (${openSyms.map((s) => escHtml(s.replace(/\.NS$/, ""))).join(", ")})` : "";
+    const positions = arena.tracks[m.track].portfolio.open_positions;
     lines.push(
       `\n<b>${escHtml(m.label)}:</b> ₹${m.equity_inr.toFixed(2)} (${fmtSignedInr(m.net_return_inr)}, <b>${fmtSignedPct(m.net_return_pct)}</b>)\n` +
-        `  Trades: ${m.closed_trades} closed (${m.win_rate_pct}% win, ${m.avg_r_multiple}R) | Open: ${m.open_count}/2${openNote} | DD ₹${m.max_drawdown_inr.toFixed(2)}`
+        `  Trades: ${m.closed_trades} closed (${m.win_rate_pct}% win, ${m.avg_r_multiple}R) | Open: ${m.open_count}/2 | DD ₹${m.max_drawdown_inr.toFixed(2)}`
     );
+    for (const pos of positions) {
+      const ltp = ltpMap[pos.symbol] ?? pos.entry_price;
+      const estSellFee = calculateZerodhaCncSellCharges(pos.qty * ltp).total_inr;
+      const netEst = (ltp - pos.entry_price) * pos.qty - pos.buy_charges_inr - estSellFee;
+      const guard = evaluateHoldGuard(
+        {
+          trade_id: pos.trade_id,
+          symbol: pos.symbol,
+          qty: pos.qty,
+          entry_price: pos.entry_price,
+          stop_loss: pos.stop_loss,
+          target: pos.target,
+          entry_date: pos.entry_date,
+        },
+        ltp,
+        asOfDate
+      );
+      lines.push(
+        `  • <b>${escHtml(pos.symbol)}</b> ${pos.qty} @ ${fmtInr(pos.entry_price)} → <b>${fmtInr(ltp)}</b> (${fmtSignedInr(netEst)}, ${guard.trading_days_held}d) | SL ${fmtInr(pos.stop_loss)} | Tgt ${fmtInr(pos.target)}`
+      );
+    }
   }
 
   const r = cmp.gemini_reliability;
@@ -581,6 +618,36 @@ export function formatSandboxArenaHtml(
     for (const s of latestSells) {
       lines.push(
         `• ${escHtml(s.date)} <b>${escHtml(s.symbol)}</b> (${s.days_held}d, ${fmtSignedInr(s.unrealized_net_pnl_inr)}) → <code>${escHtml(s.decision)}</code>: ${escHtml(s.rationale.slice(0, 95))}`
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/** Formats the last N closed trades for all 3 Arena tracks with PROFIT / LOSS and exact net ₹. */
+export function formatArenaClosedLogsHtml(
+  arenaPath: string = DEFAULT_SANDBOX_ARENA_PATH,
+  limitPerTrack: number = 5
+): string {
+  const arena = loadSandboxArena(arenaPath);
+  const keys: ArenaTrackKey[] = ["breakout", "pullback", "gemini_research"];
+  const lines = [`<b>📜 Arena Closed Trade Logs</b> (last ${limitPerTrack} per method)`];
+
+  for (const key of keys) {
+    const p = arena.tracks[key].portfolio;
+    const recent = p.closed_trades.slice(-limitPerTrack).reverse();
+    lines.push(
+      `\n<b>${escHtml(STRATEGY_LABELS[key])}</b> (Realized Net: <b>${fmtSignedInr(p.realized_net_pnl_inr)}</b>)`
+    );
+    if (recent.length === 0) {
+      lines.push("  • No closed trades yet.");
+      continue;
+    }
+    for (const t of recent) {
+      const tag = t.net_pnl_inr >= 0 ? "PROFIT" : "LOSS";
+      lines.push(
+        `  • <code>${tag}</code> <b>${fmtSignedInr(t.net_pnl_inr)}</b> | <b>${escHtml(t.symbol)}</b> ${t.qty} @ ${fmtInr(t.entry_price)}→${fmtInr(t.exit_price)} (${t.r_multiple >= 0 ? "+" : ""}${t.r_multiple.toFixed(2)}R, ${t.days_held}d) [<code>${escHtml(t.exit_reason)}</code>]`
       );
     }
   }

@@ -21,9 +21,10 @@ import { fetchYahooChartJson, httpRequest } from "./http.ts";
 import { loadAlerts, saveAlerts, type AlertRule } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
 import {
-  getArenaOpenPositions,
+  getAllArenaOpenSymbols,
   runArenaBreakoutIntradayCycle,
 } from "./sandbox_arena.ts";
+import { STRATEGY_LABELS } from "./strategies/types.ts";
 import { calculatePositionSize } from "./sizing.ts";
 
 export function isNseMarketHours(now: Date = new Date()): boolean {
@@ -212,9 +213,7 @@ export async function runCycle(options?: {
   db.initSchema();
   const openTrades = fetchOpenTrades(db);
   const openTradeMap = new Map<string, OpenTradeRecord>(openTrades.map((t) => [t.symbol, t]));
-  const sandboxOpenSyms = sandboxActive
-    ? getArenaOpenPositions(arenaPath, "breakout").map((p) => p.symbol)
-    : [];
+  const sandboxOpenSyms = sandboxActive ? getAllArenaOpenSymbols(arenaPath) : [];
 
   const symbols = Array.from(
     new Set([
@@ -425,15 +424,18 @@ export async function runCycle(options?: {
     sandboxOpened = cycleRes.opened_positions.length;
 
     if (!options?.skipNotify && (cycleRes.closed_trades.length > 0 || cycleRes.opened_positions.length > 0)) {
-      const sbxLines = ["🏟️ *ARENA TRACK 1 (BREAKOUT+AI+INTRA) UPDATE*"];
-      for (const t of cycleRes.closed_trades) {
-        sbxLines.push(
-          `• CLOSED *${t.symbol}* @ ₹${t.exit_price.toFixed(2)} | Net ${t.net_pnl_inr >= 0 ? "+" : "-"}₹${Math.abs(t.net_pnl_inr).toFixed(2)} (fees ₹${t.charges_inr.toFixed(2)}) [${t.exit_reason}]`
-        );
+      const sbxLines = ["🏟️ *ARENA INTRADAY UPDATE*"];
+      for (const [trackKey, closedList] of Object.entries(cycleRes.closed_by_track)) {
+        const label = STRATEGY_LABELS[trackKey as keyof typeof STRATEGY_LABELS] ?? trackKey;
+        for (const t of closedList) {
+          sbxLines.push(
+            `• [${label}] SELL *${t.symbol}* @ ₹${t.exit_price.toFixed(2)} | Net ${t.net_pnl_inr >= 0 ? "+" : "-"}₹${Math.abs(t.net_pnl_inr).toFixed(2)} (fees ₹${t.charges_inr.toFixed(2)}) [${t.exit_reason}]`
+          );
+        }
       }
       for (const p of cycleRes.opened_positions) {
         sbxLines.push(
-          `• OPENED *${p.symbol}* ${p.qty} CNC @ ₹${p.entry_price.toFixed(2)} | SL ₹${p.stop_loss.toFixed(2)} | Tgt ₹${p.target.toFixed(2)}`
+          `• [${STRATEGY_LABELS.breakout}] BUY *${p.symbol}* ${p.qty} CNC @ ₹${p.entry_price.toFixed(2)} | SL ₹${p.stop_loss.toFixed(2)} | Tgt ₹${p.target.toFixed(2)}`
         );
       }
       await notifyFn(sbxLines.join("\n"), { parseMode: "Markdown" });

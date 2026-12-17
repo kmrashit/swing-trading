@@ -554,10 +554,12 @@ describe("agy-swing Bun suite", () => {
         "utf-8"
       );
 
+      const arenaPath = join(tmp, "sandbox_arena.json");
       const deps = {
         dbPath,
         alertsPath,
         watchlistPath,
+        arenaPath,
         kiteSnapshotPath: snapshotPath,
         journalPath,
         asOfDate: "2026-12-14",
@@ -625,16 +627,24 @@ describe("agy-swing Bun suite", () => {
 
       const closeOut = await handleTelegramCommand("/closetrade SBIN 550", deps);
       expect(closeOut).toContain("Trade Closed");
-      expect(closeOut).toContain("+₹250.00");
-      expect(closeOut).toContain("+2.50R");
+      expect(closeOut).toContain("+₹225.29");
+      expect(closeOut).toContain("Gross +₹250.00");
+      expect(closeOut).toContain("+2.25R");
+
+      const logsTradeOut = await handleTelegramCommand("/logsTrade", deps);
+      expect(logsTradeOut).toContain("Closed Personal Trades");
+      expect(logsTradeOut).toContain("PROFIT");
+      expect(logsTradeOut).toContain("+₹225.29");
 
       const helpOut = await handleTelegramCommand("/help", deps);
-      expect(helpOut).toContain("/holdings");
+      expect(helpOut).toContain("/listtrade");
       expect(helpOut).not.toContain("/ip");
+      expect(helpOut).not.toContain("/ailog");
+      expect(helpOut).not.toContain("/breadth");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("device benchmark produces department scores and persists scorecard JSON", () => {
     const tmp = mkdtempSync(join(tmpdir(), "agy-swing-bench-"));
