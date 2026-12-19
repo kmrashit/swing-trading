@@ -12,6 +12,7 @@ import {
   DEFAULT_SANDBOX_ARENA_PATH,
   DEFAULT_WATCHLIST_PATH,
   getIstParts,
+  isWithinIstWindow,
   loadEnvFile,
   normalizeNseSymbol,
 } from "./common.ts";
@@ -26,6 +27,7 @@ import {
   runArenaBreakoutIntradayCycle,
   runSandboxArenaPreCloseCycle,
 } from "./sandbox_arena.ts";
+import { ALL_STRATEGY_IDS } from "./strategies/registry.ts";
 import { fetchLtpMap, isAlertBreached } from "./watcher.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
 
@@ -100,7 +102,7 @@ export async function runPreClosePipeline(options?: {
     return ltp !== undefined && a.condition === "ABOVE" && isAlertBreached(a, ltp);
   });
 
-  // 2b. AI pre-close tie-breaker for 15d time-stops and 15:05 provisional breakouts
+  // 2b. AI pre-close tie-breaker for real open-position 15d time-stops only (never blocks breakout entries)
   const tieBreakerItems: PreCloseTieBreakerItem[] = [];
   for (const d of realExitAlerts) {
     if (d.action === "TIME_STOP_REVIEW") {
@@ -109,18 +111,6 @@ export async function runPreClosePipeline(options?: {
         kind: "TIME_STOP_EXIT",
         ltp: d.ltp,
         notes: d.reason,
-      });
-    }
-  }
-  for (const a of breachedEntries) {
-    const sym = normalizeNseSymbol(a.symbol);
-    const ltp = ltpMap[sym];
-    if (ltp !== undefined) {
-      tieBreakerItems.push({
-        symbol: sym,
-        kind: "PROVISIONAL_ENTRY",
-        ltp,
-        notes: a.notes,
       });
     }
   }
@@ -146,7 +136,7 @@ export async function runPreClosePipeline(options?: {
     });
   }
 
-  // 3. Sandbox Arena pre-close execution (exits across enabled tracks, then Track 1 Breakout+AI+Intra entries)
+  // 3. Sandbox Arena pre-close execution (exits across enabled tracks, then Track 1 deterministic Breakout entries)
   const sbxClosed: SandboxClosedTrade[] = [];
   const sbxOpened: SandboxOpenPosition[] = [];
   let arenaPreRes: Awaited<ReturnType<typeof runSandboxArenaPreCloseCycle>> | null = null;
@@ -162,18 +152,13 @@ export async function runPreClosePipeline(options?: {
       skipAi: options?.skipAi,
       geminiFn: options?.geminiFn,
     });
-    sbxClosed.push(
-      ...arenaPreRes.closed_trades_by_track.breakout,
-      ...arenaPreRes.closed_trades_by_track.pullback,
-      ...arenaPreRes.closed_trades_by_track.gemini_research
-    );
+    for (const id of ALL_STRATEGY_IDS) {
+      sbxClosed.push(...(arenaPreRes.closed_trades_by_track[id] ?? []));
+    }
 
     if (breadth.regime !== "DEFENSIVE") {
       const preCloseEntries = breachedEntries
-        .filter((a) => {
-          const sym = normalizeNseSymbol(a.symbol);
-          return a.stop_loss > 0 && a.target > 0 && tieBreaker.notes_by_symbol[sym]?.action_hint !== "SKIP";
-        })
+        .filter((a) => a.stop_loss > 0 && a.target > 0)
         .map((a) => {
           const sym = normalizeNseSymbol(a.symbol);
           return {
@@ -219,55 +204,54 @@ export async function runPreClosePipeline(options?: {
   }
 
   const lines = [
-    `<b>⏰ 15:05 IST Pre-Close Check</b> (${esc(asOfDate)})`,
-    `Regime: <b>${esc(breadth.regime)}</b> | 25 mins left before NSE close`,
+    `<b>⏰ Pre-Close 15:05</b> (${esc(asOfDate)} | <b>${esc(breadth.regime)}</b>)`,
   ];
 
   if (realExitAlerts.length > 0) {
-    lines.push("\n<b>🚨 Same-Day Exit Window (Real Positions):</b>");
+    lines.push(`\n<b>🚨 Exits (${realExitAlerts.length}):</b>`);
     for (const d of realExitAlerts) {
       const aiNote = tieBreaker.notes_by_symbol[d.symbol];
       lines.push(
-        `• <b>SELL ${esc(d.symbol)}</b> (${d.qty} qty) @ ₹${d.ltp.toFixed(2)} — <code>${esc(d.action)}</code>\n  ${esc(d.reason)}` +
-          (aiNote ? `\n  🤖 <b>${esc(aiNote.action_hint)}:</b> ${esc(aiNote.rationale)}` : "")
+        `• <b>SELL ${esc(d.symbol)}</b> ×${d.qty} @ ₹${d.ltp.toFixed(0)} [${esc(d.action)}]` +
+          (aiNote ? ` — ${esc(aiNote.action_hint)}: ${esc(aiNote.rationale.slice(0, 60))}` : "")
       );
     }
-  } else {
-    lines.push("\nReal Positions: No pre-close exits triggered.");
   }
 
   if (breachedEntries.length > 0) {
-    lines.push("\n<b>📈 Active Watches Above Trigger Before Close:</b>");
+    lines.push(`\n<b>📈 Breakouts Hit (${breachedEntries.length}):</b>`);
     for (const a of breachedEntries) {
       const sym = normalizeNseSymbol(a.symbol);
       const ltp = ltpMap[sym];
-      const aiNote = tieBreaker.notes_by_symbol[sym];
       lines.push(
-        `• <b>${esc(sym)}</b> LTP ₹${ltp.toFixed(2)} (&gt; ₹${a.price.toFixed(2)}) | SL ₹${a.stop_loss ?? "-"} | Tgt ₹${a.target ?? "-"}` +
-          (aiNote ? `\n  🤖 <b>${esc(aiNote.action_hint)}:</b> ${esc(aiNote.rationale)}` : "")
+        `• <b>${esc(sym)}</b> ₹${ltp.toFixed(0)} (&gt;₹${a.price.toFixed(0)}) | SL ₹${a.stop_loss ?? "-"} Tgt ₹${a.target ?? "-"}`
       );
     }
+  }
+
+  if (realExitAlerts.length === 0 && breachedEntries.length === 0) {
+    lines.push(`Real: 0 exits | Watches: 0 hit`);
   }
 
   if (sandboxEnabled && arenaPreRes) {
     const t1 = arenaPreRes.summary.tracks.breakout;
-    lines.push(
-      `\n<b>🏟️ Arena Pre-Close:</b> Track 1 Equity <b>₹${t1.equity_inr.toFixed(2)}</b> (${t1.open_count}/2 open) | Closed ${sbxClosed.length}, Opened ${sbxOpened.length}`
-    );
-    for (const t of sbxClosed) {
-      lines.push(
-        `  • [CLOSED] ${esc(t.symbol)} @ ₹${t.exit_price.toFixed(2)} | Net ${t.net_pnl_inr >= 0 ? "+" : "-"}₹${Math.abs(t.net_pnl_inr).toFixed(2)} (${esc(t.exit_reason)})`
-      );
-    }
-    for (const p of sbxOpened) {
-      lines.push(
-        `  • [OPENED] ${esc(p.symbol)} ${p.qty} @ ₹${p.entry_price.toFixed(2)} (SL ₹${p.stop_loss.toFixed(2)})`
-      );
-    }
     const c = arenaPreRes.closed_today;
     lines.push(
-      `  • Exits by Track: Breakout ${c.breakout} | Pullback ${c.pullback} | Gemini ${c.gemini_research}`
+      `Arena T1: ₹${t1.equity_inr.toFixed(0)} (${t1.open_count}/2) | Closed ${sbxClosed.length}, Open +${sbxOpened.length}`
     );
+    if (sbxClosed.length > 0) {
+      lines.push(
+        `Exits: B${c.breakout} P${c.pullback} G${c.gemini_research} V${c.vcp_squeeze} R${c.rsi2_reversion} F${c.flag_momentum}`
+      );
+      for (const t of sbxClosed) {
+        lines.push(
+          `• OUT ${esc(t.symbol)} @ ₹${t.exit_price.toFixed(0)} (${t.net_pnl_inr >= 0 ? "+" : "-"}₹${Math.abs(t.net_pnl_inr).toFixed(0)} ${esc(t.exit_reason)})`
+        );
+      }
+    }
+    for (const p of sbxOpened) {
+      lines.push(`• IN ${esc(p.symbol)} ×${p.qty} @ ₹${p.entry_price.toFixed(0)} (SL ₹${p.stop_loss.toFixed(0)})`);
+    }
   }
 
   if (!options?.skipNotify) {
@@ -296,8 +280,19 @@ if (import.meta.main) {
       "prices-json": { type: "string" },
       "skip-notify": { type: "boolean", default: false },
       "skip-ai": { type: "boolean", default: false },
+      scheduled: { type: "boolean", default: false },
     },
   });
+
+  if (values.scheduled && !isWithinIstWindow(14, 55, 15, 25)) {
+    console.log(
+      JSON.stringify({
+        skipped: "outside pre-close window (Mon-Fri 14:55-15:25 IST)",
+        ist: getIstParts().iso,
+      })
+    );
+    process.exit(0);
+  }
 
   const res = await runPreClosePipeline({
     dbPath: values.db,

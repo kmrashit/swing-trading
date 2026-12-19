@@ -7,7 +7,7 @@ import {
 } from "../common.ts";
 import { type DailyCandle, type ScanCandidate } from "../eod_scan.ts";
 import { queryJournal } from "../../.agents/skills/trader-memory-core/scripts/journal.ts";
-import { summarizeRecentBars } from "./candle_summary.ts";
+import { compactHeadlines, formatCompactBars } from "./candle_summary.ts";
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_GEMINI_TIMEOUT_MS,
@@ -84,56 +84,42 @@ export async function evaluateCandidatesWithAi(params: {
 
   const recentLessons = queryJournal({
     journalPath: params.journalPath ?? DEFAULT_JOURNAL_PATH,
-    limit: 8,
+    limit: 5,
   });
 
-  const payload = {
-    capital_rules: {
-      total_capital_inr: TOTAL_CAPITAL_INR,
-      max_risk_per_trade_inr: 100,
-      max_open_slots: MAX_OPEN_POSITIONS,
-      hold_horizon_days: "3-15",
-      open_positions_now: params.openSymbols,
-    },
-    market_regime: {
-      regime: params.regime,
-      pct_above_20dma: params.pctAbove20Dma ?? null,
-      pct_above_50dma: params.pctAbove50Dma ?? null,
-    },
-    recent_journal_lessons: recentLessons.map((l) => ({
-      symbol: l.symbol,
-      event: l.event,
-      decision: l.decision,
-      summary: l.summary,
-      tags: l.tags,
-    })),
-    candidates: topCandidates.map((c) => ({
-      symbol: c.symbol,
-      score: c.score,
-      close: c.close,
-      dma20: c.dma20,
-      dma50: c.dma50,
-      volume_ratio: c.volume_ratio,
-      consolidation_range_pct: c.consolidation_range_pct,
-      qty: c.qty,
-      stop_loss: c.suggested_stop_loss,
-      target: c.suggested_target,
-      rr: c.risk_reward_ratio,
-      recent_12_bars: summarizeRecentBars(params.candlesBySymbol.get(c.symbol) ?? [], 12),
-      news_headlines: newsBySymbol?.[c.symbol] ?? [],
-    })),
+  const payload: Record<string, unknown> = {
+    regime: `${params.regime} (>20DMA:${params.pctAbove20Dma ?? "-"}%, >50DMA:${params.pctAbove50Dma ?? "-"}%)`,
+    ...(params.openSymbols.length > 0
+      ? { open: params.openSymbols.map((s) => s.replace(/\.NS$/, "")) }
+      : {}),
+    ...(recentLessons.length > 0
+      ? { lessons: recentLessons.map((l) => l.summary.slice(0, 140)) }
+      : {}),
+    candidates: topCandidates.map((c) => {
+      const news = compactHeadlines(newsBySymbol?.[c.symbol], 3, 90);
+      return {
+        sym: c.symbol,
+        score: c.score,
+        c: c.close,
+        dma20: c.dma20,
+        dma50: c.dma50,
+        volR: c.volume_ratio,
+        rngPct: c.consolidation_range_pct,
+        qty: c.qty,
+        sl: c.suggested_stop_loss,
+        tgt: c.suggested_target,
+        rr: c.risk_reward_ratio,
+        bars: formatCompactBars(params.candlesBySymbol.get(c.symbol) ?? [], 8),
+        ...(news.length > 0 ? { news } : {}),
+      };
+    }),
   };
 
   const prompt =
-    "You are an NSE Cash-Equity (CNC) Swing Trading risk filter (3-15 day breakout swings).\n" +
-    "Review ONLY the provided scanner candidates. Code already verified math/sizing.\n" +
-    "Flag traps:\n" +
-    "1) Exhaustion/rejection candles (large upper_wick_pct > 45% or weak close_in_range_pct < 40% on breakout day).\n" +
-    "2) Sector/group overlap with open_positions_now OR approving multiple stocks in the exact same sector/conglomerate.\n" +
-    "3) Corporate-event/earnings/regulatory traps in news_headlines.\n" +
-    "4) Repeating mistakes listed in recent_journal_lessons.\n\n" +
-    "Return STRICT JSON array with one object per candidate:\n" +
-    '[{"symbol":"SYM.NS","decision":"APPROVE"|"WATCH"|"SKIP","confidence":1-10,"risk_flags":["..."],"thesis":"concise 1-sentence reason"}]\n\n' +
+    `NSE CNC swing filter (3-15d, ₹${TOTAL_CAPITAL_INR} cap, ₹100 risk, max ${MAX_OPEN_POSITIONS} slots). Math/sizing verified.\n` +
+    "Flag traps: 1) Exhaustion (UW%>45 or CIR%<40 on breakout), 2) Sector/group overlap with open or among picks, 3) Negative news/events, 4) Repeating lessons.\n" +
+    "bars=MM-DD|O|H|L|C|Vol|UW%|CIR%.\n" +
+    'Return STRICT JSON array: [{"symbol":"SYM.NS","decision":"APPROVE"|"WATCH"|"SKIP","confidence":1-10,"risk_flags":["..."],"thesis":"1-sentence reason"}]\n' +
     JSON.stringify(payload);
 
   const geminiFn = params.geminiFn ?? callGemini;
@@ -226,22 +212,23 @@ export async function evaluatePreCloseTieBreaker(params: {
     return { used_ai: false, notes_by_symbol: {} };
   }
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     regime: params.regime,
-    open_symbols: params.openSymbols,
+    ...(params.openSymbols.length > 0
+      ? { open: params.openSymbols.map((s) => s.replace(/\.NS$/, "")) }
+      : {}),
     items: params.items.slice(0, 5).map((item) => ({
-      symbol: item.symbol,
+      sym: item.symbol,
       kind: item.kind,
       ltp: item.ltp,
-      notes: item.notes ?? "",
-      recent_8_bars: summarizeRecentBars(params.candlesBySymbol.get(item.symbol) ?? [], 8),
+      ...(item.notes ? { notes: item.notes.slice(0, 120) } : {}),
+      bars: formatCompactBars(params.candlesBySymbol.get(item.symbol) ?? [], 6),
     })),
   };
 
   const prompt =
-    "You are an NSE 15:05 IST pre-close CNC swing advisor (25 mins before market close).\n" +
-    "For each item, provide a concise 1-2 line rationale on whether to act before close.\n" +
-    'Return STRICT JSON array: [{"symbol":"SYM.NS","action_hint":"ENTER"|"EXIT"|"HOLD"|"SKIP","rationale":"..."}]\n' +
+    "NSE 15:05 IST pre-close CNC swing advisor (25m to close). bars=MM-DD|O|H|L|C|Vol|UW%|CIR%.\n" +
+    'Give 1-2 line rationale per item. Return STRICT JSON array: [{"symbol":"SYM.NS","action_hint":"ENTER"|"EXIT"|"HOLD"|"SKIP","rationale":"..."}]\n' +
     JSON.stringify(payload);
 
   const geminiFn = params.geminiFn ?? callGemini;

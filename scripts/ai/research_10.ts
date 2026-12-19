@@ -9,7 +9,7 @@ import { type DailyCandle } from "../eod_scan.ts";
 import { calculatePositionSize } from "../sizing.ts";
 import { mean, round2 } from "../utils/math.ts";
 import { queryJournal } from "../../.agents/skills/trader-memory-core/scripts/journal.ts";
-import { summarizeRecentBars } from "./candle_summary.ts";
+import { compactHeadlines, formatCompactBars } from "./candle_summary.ts";
 import { DEFAULT_GEMINI_MODEL, callGemini, stripJsonFences } from "./gemini_client.ts";
 import { fetchStockNewsHeadlines } from "./news_rss.ts";
 
@@ -56,7 +56,11 @@ export interface GeminiTenStockFollowUpResult {
 }
 
 function pctChange(fromVal: number, toVal: number): number {
-  return fromVal > 0 ? round2(((toVal - fromVal) / fromVal) * 100) : 0;
+  return fromVal > 0 ? Math.round(((toVal - fromVal) / fromVal) * 1000) / 10 : 0;
+}
+
+function round1(val: number): number {
+  return Math.round(val * 10) / 10;
 }
 
 /**
@@ -72,11 +76,12 @@ export async function requestGeminiTenStockShortlist(params: {
   geminiFn?: typeof callGemini;
 }): Promise<GeminiTenStockShortlistResult> {
   const maxSlotBudget = params.maxSlotBudgetInr ?? TARGET_ALLOCATION_INR;
+  const openSet = new Set(params.openSymbols.map((s) => normalizeNseSymbol(s)));
   const universeLines: string[] = [];
   const eligibleSet = new Set<string>();
 
   for (const [symbol, candles] of params.candlesBySymbol.entries()) {
-    if (candles.length < 50) continue;
+    if (candles.length < 50 || openSet.has(symbol)) continue;
     const closes = candles.map((c) => Number(c.close));
     const highs = candles.map((c) => Number(c.high));
     const lows = candles.map((c) => Number(c.low));
@@ -87,7 +92,7 @@ export async function requestGeminiTenStockShortlist(params: {
     const dma20 = mean(closes.slice(-20));
     const dma50 = mean(closes.slice(-50));
     const avgVol20 = mean(vols.slice(-21, -1));
-    const volRatio = avgVol20 > 0 ? round2(vols[vols.length - 1] / avgVol20) : 1;
+    const volRatio = avgVol20 > 0 ? round1(vols[vols.length - 1] / avgVol20) : 1;
     const prevClose = closes[closes.length - 2];
     const close5Back = closes[Math.max(0, closes.length - 6)];
     const close20Back = closes[Math.max(0, closes.length - 21)];
@@ -99,8 +104,8 @@ export async function requestGeminiTenStockShortlist(params: {
     eligibleSet.add(symbol);
     universeLines.push(
       [
-        symbol,
-        round2(close),
+        symbol.replace(/\.NS$/, ""),
+        round1(close),
         pctChange(prevClose, close),
         pctChange(close5Back, close),
         pctChange(close20Back, close),
@@ -125,20 +130,24 @@ export async function requestGeminiTenStockShortlist(params: {
 
   const recentLessons = queryJournal({
     journalPath: params.journalPath ?? DEFAULT_JOURNAL_PATH,
-    limit: 6,
+    limit: 4,
   });
 
+  const meta: Record<string, unknown> = {
+    regime: `${params.breadth.regime} (>20DMA:${params.breadth.pct_above_20dma}%, >50DMA:${params.breadth.pct_above_50dma}%)`,
+    ...(params.openSymbols.length > 0
+      ? { open: params.openSymbols.map((s) => s.replace(/\.NS$/, "")) }
+      : {}),
+    ...(recentLessons.length > 0
+      ? { lessons: recentLessons.map((l) => l.summary.slice(0, 120)) }
+      : {}),
+  };
+
   const prompt =
-    "You are an NSE Cash-Equity (CNC) Swing Research Analyst (3-15 day holding horizon, ₹5,000 capital, max 2 slots).\n" +
-    "From the eligible NSE stocks below (pipe columns: symbol|close|1d%|5d%|20d%|vs20DMA%|vs50DMA%|volRatio|vs15dHigh%|closeInRange%), " +
-    "select a shortlist of EXACTLY 10 best swing-trade candidates to investigate further with news and fundamentals.\n" +
-    "Avoid symbols already in open_positions and avoid overcrowded single-sector concentration.\n" +
-    'Return STRICT JSON: {"shortlist":[{"symbol":"SYM.NS","reason":"brief 1-line why it made the top 10"}]}\n\n' +
-    JSON.stringify({
-      market_regime: params.breadth,
-      open_positions: params.openSymbols,
-      recent_lessons: recentLessons.map((l) => l.summary),
-    }) +
+    `NSE CNC Swing Analyst (3-15d, ₹${TOTAL_CAPITAL_INR} cap, max 2 slots).\n` +
+    "From UNIVERSE (sym|c|1d%|5d%|20d%|vs20d%|vs50d%|volR|vs15h%|cir%), select a shortlist of EXACTLY 10 best swing candidates for news follow-up. Avoid sector overcrowding.\n" +
+    'Return STRICT JSON: {"shortlist":[{"symbol":"SYM.NS","reason":"1-line why"}]}\n' +
+    JSON.stringify(meta) +
     "\nUNIVERSE:\n" +
     universeLines.join("\n");
 
@@ -299,7 +308,7 @@ export async function followUpTenStocksWithNews(params: {
   if (!newsBySymbol) {
     const fetched = await mapWithConcurrency(picks, 4, async (p) => ({
       symbol: p.symbol,
-      headlines: await fetchNewsFn(p.symbol, 4),
+      headlines: await fetchNewsFn(p.symbol, 3),
     }));
     newsBySymbol = {};
     for (const f of fetched) newsBySymbol[f.symbol] = f.headlines;
@@ -326,25 +335,26 @@ export async function followUpTenStocksWithNews(params: {
     });
     if (!ticket) continue;
     const headlines = newsBySymbol[p.symbol] ?? [];
+    const promptNews = compactHeadlines(headlines, 3, 90);
     contextMap.set(p.symbol, { ticket, headlines });
     stockContexts.push({
-      symbol: p.symbol,
-      initial_shortlist_reason: p.reason,
-      close: ticket.close,
+      sym: p.symbol,
+      pick_why: p.reason.slice(0, 100),
+      c: ticket.close,
       dma20: ticket.dma20,
       dma50: ticket.dma50,
-      vol_ratio: ticket.vol_ratio,
-      sizing_check: {
-        approved: ticket.sizing.approved,
-        reason: ticket.sizing.reason,
+      volR: ticket.vol_ratio,
+      sizing: {
+        ok: ticket.sizing.approved,
+        ...(ticket.sizing.approved ? {} : { why: ticket.sizing.reason }),
         qty: ticket.sizing.qty,
-        stop_loss: ticket.stop_loss,
-        target: ticket.target,
-        gross_rr: ticket.sizing.risk_reward_ratio,
-        net_rr: ticket.sizing.net_risk_reward_ratio,
+        sl: ticket.stop_loss,
+        tgt: ticket.target,
+        gRR: ticket.sizing.risk_reward_ratio,
+        nRR: ticket.sizing.net_risk_reward_ratio,
       },
-      recent_6_bars: summarizeRecentBars(candles, 6),
-      news_headlines: headlines,
+      bars: formatCompactBars(candles, 6),
+      ...(promptNews.length > 0 ? { news: promptNews } : {}),
     });
   }
 
@@ -358,18 +368,19 @@ export async function followUpTenStocksWithNews(params: {
     };
   }
 
+  const followPayload: Record<string, unknown> = {
+    regime: `${params.breadth.regime} (>20DMA:${params.breadth.pct_above_20dma}%, >50DMA:${params.breadth.pct_above_50dma}%)`,
+    ...(params.openSymbols.length > 0
+      ? { open: params.openSymbols.map((s) => s.replace(/\.NS$/, "")) }
+      : {}),
+    candidates: stockContexts,
+  };
+
   const prompt =
-    "Follow-up research on your 10 shortlisted NSE CNC swing candidates.\n" +
-    "For EACH candidate, answer using the provided news_headlines, recent_6_bars, market_regime, and sizing_check:\n" +
-    "1) Summarize news catalysts or negative event risks.\n" +
-    "2) Explain WHY we should buy this stock right now (or why not), considering Zerodha CNC fees & net_rr.\n" +
-    "3) Decide BUY (only high-conviction with sizing_check.approved=true and no negative trap), WATCH, or SKIP, and rank 1 (best) to 10.\n" +
-    'Return STRICT JSON array: [{"symbol":"SYM.NS","rank":1,"decision":"BUY"|"WATCH"|"SKIP","confidence":1-10,"news_summary":"...","why_buy":"...","risk_flags":["..."]}]\n\n' +
-    JSON.stringify({
-      market_regime: params.breadth,
-      open_positions: params.openSymbols,
-      candidates: stockContexts,
-    });
+    "Follow-up on shortlisted NSE CNC swing candidates. bars=MM-DD|O|H|L|C|Vol|UW%|CIR%.\n" +
+    "Per stock: 1) Note news catalysts/risks, 2) Why BUY now (factoring Zerodha CNC fees & nRR), 3) Rank 1(best)-10 & decide BUY (only if sizing.ok=true & no trap), WATCH, or SKIP.\n" +
+    'Return STRICT JSON array: [{"symbol":"SYM.NS","rank":1,"decision":"BUY"|"WATCH"|"SKIP","confidence":1-10,"news_summary":"...","why_buy":"...","risk_flags":["..."]}]\n' +
+    JSON.stringify(followPayload);
 
   const geminiFn = params.geminiFn ?? callGemini;
   const res = await geminiFn({

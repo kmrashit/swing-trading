@@ -12,7 +12,13 @@ import {
   TOTAL_CAPITAL_INR,
 } from "../../../../scripts/common.ts";
 import { DuckDBClient, loadCandlesBySymbol } from "../../../../scripts/db.ts";
-import { evaluatePullbackCandles, evaluateSymbolCandles } from "../../../../scripts/eod_scan.ts";
+import {
+  evaluateFlagMomentumCandles,
+  evaluatePullbackCandles,
+  evaluateRsi2ReversionCandles,
+  evaluateSymbolCandles,
+  evaluateVcpSqueezeCandles,
+} from "../../../../scripts/eod_scan.ts";
 
 interface OpenPosition {
   symbol: string;
@@ -58,7 +64,28 @@ export interface BacktestSummary {
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
-export type BacktestStrategy = "breakout" | "pullback";
+export type BacktestStrategy =
+  | "breakout"
+  | "pullback"
+  | "vcp_squeeze"
+  | "rsi2_reversion"
+  | "flag_momentum";
+
+const ALL_BACKTEST_STRATEGIES: readonly BacktestStrategy[] = [
+  "breakout",
+  "pullback",
+  "vcp_squeeze",
+  "rsi2_reversion",
+  "flag_momentum",
+] as const;
+
+const EVALUATOR_BY_STRATEGY = {
+  breakout: evaluateSymbolCandles,
+  pullback: evaluatePullbackCandles,
+  vcp_squeeze: evaluateVcpSqueezeCandles,
+  rsi2_reversion: evaluateRsi2ReversionCandles,
+  flag_momentum: evaluateFlagMomentumCandles,
+} as const;
 
 export function runBacktest(params: {
   db: DuckDBClient;
@@ -96,7 +123,7 @@ export function runBacktest(params: {
   const closedTrades: ClosedBacktestTrade[] = [];
   const equityCurve: number[] = [TOTAL_CAPITAL_INR];
 
-  const evalFn = strategy === "pullback" ? evaluatePullbackCandles : evaluateSymbolCandles;
+  const evalFn = EVALUATOR_BY_STRATEGY[strategy];
 
   for (const currentDate of allDates) {
     if (params.fromDate && currentDate < params.fromDate) continue;
@@ -284,9 +311,17 @@ if (import.meta.main) {
     const breakout = runBacktest({ ...shared, strategy: "breakout" });
     const pullback = runBacktest({ ...shared, strategy: "pullback" });
     console.log(JSON.stringify({ breakout, pullback }, null, 2));
+  } else if (values.strategy === "all") {
+    const out: Record<string, BacktestSummary> = {};
+    for (const s of ALL_BACKTEST_STRATEGIES) {
+      out[s] = runBacktest({ ...shared, strategy: s });
+    }
+    console.log(JSON.stringify(out, null, 2));
   } else {
-    const strategy: BacktestStrategy =
-      values.strategy === "pullback" ? "pullback" : "breakout";
+    const raw = values.strategy as BacktestStrategy;
+    const strategy: BacktestStrategy = ALL_BACKTEST_STRATEGIES.includes(raw)
+      ? raw
+      : "breakout";
     console.log(JSON.stringify(runBacktest({ ...shared, strategy }), null, 2));
   }
 }

@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DuckDBClient } from "../scripts/db.ts";
-import { evaluatePullbackCandles, type DailyCandle } from "../scripts/eod_scan.ts";
+import {
+  evaluateFlagMomentumCandles,
+  evaluatePullbackCandles,
+  evaluateRsi2ReversionCandles,
+  evaluateVcpSqueezeCandles,
+  type DailyCandle,
+} from "../scripts/eod_scan.ts";
+import { computeRsi } from "../scripts/utils/math.ts";
 import { upsertOhlcvRows, type OhlcvRow } from "../scripts/ingest_eod.ts";
 import { runBacktest } from "../.agents/skills/backtest-expert/scripts/backtest.ts";
 
@@ -153,5 +160,90 @@ describe("pullback-in-uptrend evaluator & backtest comparison", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("computeRsi and new evaluators: VCP Squeeze, RSI-2 Reversion, and Flag Momentum", () => {
+    expect(computeRsi([10, 12, 14, 16, 18], 2)).toBe(100);
+    expect(computeRsi([18, 16, 14, 12, 10], 2)).toBe(0);
+
+    // 1. VCP Squeeze: wide swings early, then tight 10-day squeeze above 50-DMA, then volume breakout
+    const vcp: DailyCandle[] = [];
+    const start = new Date("2026-08-01T00:00:00Z");
+    for (let i = 0; i < 65; i++) {
+      const d = new Date(start.getTime());
+      d.setUTCDate(start.getUTCDate() + i);
+      const date = d.toISOString().slice(0, 10);
+      if (i < 52) {
+        const swing = i % 2 === 0 ? 8 : -8;
+        const c = 300 + i * 1.1 + swing * 0.4;
+        vcp.push({ date, open: c - 2, high: c + 9, low: c - 9, close: c, volume: 120_000 });
+      } else if (i < 64) {
+        const c = 358 + (i - 52) * 0.25;
+        vcp.push({ date, open: c - 0.5, high: c + 2, low: c - 2, close: c, volume: 90_000 });
+      } else {
+        vcp.push({ date, open: 360, high: 369, low: 359, close: 367, volume: 220_000 });
+      }
+    }
+    const vcpCand = evaluateVcpSqueezeCandles({ symbol: "VCP.NS", candles: vcp });
+    expect(vcpCand).not.toBeNull();
+    expect(vcpCand!.risk_reward_ratio).toBeGreaterThanOrEqual(2.5);
+    expect(vcpCand!.max_risk_inr).toBeLessThanOrEqual(100);
+    expect(
+      evaluateVcpSqueezeCandles({ symbol: "DOWN.NS", candles: makeDowntrendCandles(65, 500) })
+    ).toBeNull();
+
+    // 2. RSI-2 Reversion: strong uptrend, sharp 3-day washout below 20-DMA, then green reversal
+    const rsiRows: DailyCandle[] = [];
+    for (let i = 0; i < 65; i++) {
+      const d = new Date(start.getTime());
+      d.setUTCDate(start.getUTCDate() + i);
+      const date = d.toISOString().slice(0, 10);
+      if (i < 61) {
+        const c = 300 + i * 1.8;
+        rsiRows.push({ date, open: c - 1, high: c + 1.5, low: c - 1.5, close: c, volume: 120_000 });
+      } else if (i === 61) {
+        rsiRows.push({ date, open: 410, high: 411, low: 399, close: 400, volume: 130_000 });
+      } else if (i === 62) {
+        rsiRows.push({ date, open: 400, high: 401, low: 391, close: 392, volume: 140_000 });
+      } else if (i === 63) {
+        rsiRows.push({ date, open: 392, high: 393, low: 384, close: 385, volume: 150_000 });
+      } else {
+        rsiRows.push({ date, open: 386, high: 394, low: 385, close: 392, volume: 165_000 });
+      }
+    }
+    const rsiCand = evaluateRsi2ReversionCandles({ symbol: "RSI2.NS", candles: rsiRows });
+    expect(rsiCand).not.toBeNull();
+    expect(rsiCand!.risk_reward_ratio).toBeGreaterThanOrEqual(2.5);
+    expect(rsiCand!.max_risk_inr).toBeLessThanOrEqual(100);
+    expect(
+      evaluateRsi2ReversionCandles({ symbol: "DOWN.NS", candles: makeDowntrendCandles(65, 500) })
+    ).toBeNull();
+
+    // 3. Flag Momentum: flat base, strong impulse pole (>=7%), tight low-vol 5d flag, volume breakout
+    const flag: DailyCandle[] = [];
+    for (let i = 0; i < 65; i++) {
+      const d = new Date(start.getTime());
+      d.setUTCDate(start.getUTCDate() + i);
+      const date = d.toISOString().slice(0, 10);
+      if (i < 48) {
+        const c = 300 + i * 0.4;
+        flag.push({ date, open: c - 0.5, high: c + 1.5, low: c - 1.5, close: c, volume: 110_000 });
+      } else if (i < 59) {
+        const c = 319 + (i - 48) * 3.5; // strong ~12% flagpole
+        flag.push({ date, open: c - 2, high: c + 2, low: c - 2.5, close: c, volume: 180_000 });
+      } else if (i < 64) {
+        const c = 354 - (i - 59) * 0.6; // tight low-vol drift
+        flag.push({ date, open: c + 0.5, high: c + 2.5, low: c - 1.5, close: c, volume: 85_000 });
+      } else {
+        flag.push({ date, open: 353, high: 363, low: 352, close: 361, volume: 220_000 });
+      }
+    }
+    const flagCand = evaluateFlagMomentumCandles({ symbol: "FLAG.NS", candles: flag });
+    expect(flagCand).not.toBeNull();
+    expect(flagCand!.risk_reward_ratio).toBeGreaterThanOrEqual(2.5);
+    expect(flagCand!.max_risk_inr).toBeLessThanOrEqual(100);
+    expect(
+      evaluateFlagMomentumCandles({ symbol: "DOWN.NS", candles: makeDowntrendCandles(65, 500) })
+    ).toBeNull();
   });
 });

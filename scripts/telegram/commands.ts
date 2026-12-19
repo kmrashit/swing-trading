@@ -23,7 +23,6 @@ import {
 } from "../common.ts";
 import { DuckDBClient, loadCandlesBySymbol, sqlLiteral } from "../db.ts";
 import { runEodPipeline } from "../eod_pipeline.ts";
-import { runEodScan } from "../eod_scan.ts";
 import { countTradingDaysHeld, evaluateHoldGuard, fetchOpenTrades } from "../hold_guard.ts";
 import { loadWatchlist } from "../ingest_eod.ts";
 import { loadAlerts, saveAlerts, upsertAlert, type AlertRule } from "../manage_alerts.ts";
@@ -43,7 +42,7 @@ import {
   resetSandboxArena,
 } from "../sandbox_arena.ts";
 import { calculatePositionSize, countOpenPositions } from "../sizing.ts";
-import { STRATEGY_LABELS } from "../strategies/types.ts";
+import { ALL_STRATEGY_IDS, STRATEGY_BADGES, STRATEGY_LABELS } from "../strategies/types.ts";
 import {
   escHtml,
   fmtInr,
@@ -134,11 +133,11 @@ async function handleHoldings(args: string[], deps: BotCommandDeps): Promise<str
   ];
 
   if (openTrades.length === 0) {
-    lines.push("\n<b>Swing Positions (trade_log):</b> None open.");
+    lines.push("\n💎 <b>Swing Positions (trade_log):</b> None");
   } else {
     let totalUnrealized = 0;
     let totalInvested = 0;
-    lines.push("\n<b>Swing Positions (trade_log):</b>");
+    lines.push("\n💎 <b>Swing Positions (trade_log)</b>");
     for (const pos of openTrades) {
       const ltp = ltpMap[pos.symbol] ?? pos.entry_price;
       const invested = pos.qty * pos.entry_price;
@@ -149,26 +148,25 @@ async function handleHoldings(args: string[], deps: BotCommandDeps): Promise<str
 
       const guard = evaluateHoldGuard(pos, ltp, deps.asOfDate);
       lines.push(
-        `• <b>${escHtml(pos.symbol)}</b> — ${pos.qty} qty @ ${fmtInr(pos.entry_price)} | LTP <b>${fmtInr(ltp)}</b>\n` +
-          `  P&amp;L: <b>${fmtSignedInr(pnl)}</b> (${fmtSignedPct(pnlPct)}) | Held: ${guard.trading_days_held}d\n` +
-          `  SL: ${fmtInr(pos.stop_loss)} | Tgt: ${fmtInr(pos.target)} | <code>${escHtml(guard.action)}</code>`
+        `  • <b>${escHtml(pos.symbol)}</b> ×${pos.qty} ${fmtInr(pos.entry_price)}→${fmtInr(ltp)} (${fmtSignedInr(pnl)}, ${fmtSignedPct(pnlPct)}, ${guard.trading_days_held}d)\n` +
+          `    SL ${fmtInr(pos.stop_loss)} | Tgt ${fmtInr(pos.target)} | <code>${escHtml(guard.action)}</code>`
       );
     }
     lines.push(
-      `Invested: ${fmtInr(totalInvested)} | Total Unrealized: <b>${fmtSignedInr(totalUnrealized)}</b>`
+      `  Invested ${fmtInr(totalInvested)} | Unrealized <b>${fmtSignedInr(totalUnrealized)}</b>`
     );
   }
 
   if (snapshot) {
     lines.push(
-      `\n<b>Zerodha Kite Snapshot</b> (synced <code>${escHtml(formatIstDisplay(snapshot.synced_at))}</code>)`
+      `\n🧾 <b>Zerodha Kite Snapshot</b> (<code>${escHtml(formatIstDisplay(snapshot.synced_at))}</code>)`
     );
     if (snapshot.available_cash_inr !== undefined) {
-      lines.push(`Available Cash: <b>${fmtInr(snapshot.available_cash_inr)}</b>`);
+      lines.push(`  Cash: <b>${fmtInr(snapshot.available_cash_inr)}</b>`);
     }
     const holdings = snapshot.holdings ?? [];
     if (holdings.length === 0) {
-      lines.push("Demat Holdings: None.");
+      lines.push("  • None");
     } else {
       for (const h of holdings) {
         const sym = normalizeNseSymbol(h.symbol);
@@ -176,64 +174,19 @@ async function handleHoldings(args: string[], deps: BotCommandDeps): Promise<str
         const pnl = h.qty * (ltp - h.avg_cost);
         const pnlPct = h.avg_cost > 0 ? ((ltp - h.avg_cost) / h.avg_cost) * 100 : 0;
         lines.push(
-          `• <b>${escHtml(sym)}</b> — ${h.qty} qty @ ${fmtInr(h.avg_cost)} | LTP ${fmtInr(ltp)} (${fmtSignedInr(pnl)}, ${fmtSignedPct(pnlPct)})`
+          `  • <b>${escHtml(sym)}</b> ×${h.qty} ${fmtInr(h.avg_cost)}→${fmtInr(ltp)} (${fmtSignedInr(pnl)}, ${fmtSignedPct(pnlPct)})`
         );
       }
     }
   } else {
     lines.push(
-      "\n<i>Tip: No local Kite snapshot yet. Run <code>/holdings live</code> or ask \"show holdings\" in CLI to sync Demat &amp; margin.</i>"
+      "\n<i>Tip: Run <code>/holdings live</code> to sync Kite Demat &amp; cash.</i>"
     );
   }
 
   if (alerts.length > 0) {
     lines.push(`\nActive Price Alerts: <b>${alerts.length}</b> (use /alerts for details)`);
   }
-  return lines.join("\n");
-}
-
-function handleScan(deps: BotCommandDeps): string {
-  const db = new DuckDBClient(deps.dbPath ?? DEFAULT_DB_PATH);
-  db.initSchema();
-  const symbols = loadWatchlist(deps.watchlistPath ?? DEFAULT_WATCHLIST_PATH);
-  const breadth = computeMarketBreadth(db);
-  const confirmed = runEodScan({ db, symbols, topN: 3, minVolRatio: 1.25 });
-  const confirmedSet = new Set(confirmed.map((c) => c.symbol));
-  const near = runEodScan({ db, symbols, topN: 6, minVolRatio: 1.05 }).filter(
-    (c) => !confirmedSet.has(c.symbol)
-  );
-
-  const lines: string[] = [
-    `<b>🔍 Swing EOD Scan</b> (${escHtml(breadth.as_of_date ?? "N/A")})`,
-    `Regime: <b>${escHtml(breadth.regime)}</b> | &gt;20DMA: ${breadth.pct_above_20dma}% | &gt;50DMA: ${breadth.pct_above_50dma}% | Adv/Dec: ${breadth.advancers}/${breadth.decliners}`,
-  ];
-
-  if (breadth.regime === "DEFENSIVE") {
-    lines.push("\n🛡️ <b>DEFENSIVE Regime:</b> Avoid fresh breakouts; protect open stops.");
-  }
-
-  if (confirmed.length > 0) {
-    lines.push("\n<b>🚀 Confirmed Breakouts (&gt;=1.25x vol):</b>");
-    for (const [i, c] of confirmed.slice(0, 3).entries()) {
-      lines.push(
-        `#${i + 1} <b>${escHtml(c.symbol)}</b> (Score ${c.score}, ${c.volume_ratio}x vol)\n` +
-          `  Entry ${fmtInr(c.close)} | Qty <b>${c.qty}</b> | SL ${fmtInr(c.suggested_stop_loss)} | Tgt ${fmtInr(c.suggested_target)} (1:${c.risk_reward_ratio})`
-      );
-    }
-  } else {
-    lines.push("\nNo confirmed &gt;=1.25x breakouts on latest EOD bar.");
-  }
-
-  if (near.length > 0) {
-    lines.push("\n<b>👀 Near-Breakout Watchlist (1.05x–1.24x vol):</b>");
-    for (const c of near.slice(0, 3)) {
-      const trig = round2(c.close * 1.005);
-      lines.push(
-        `• <b>${escHtml(c.symbol)}</b> ${fmtInr(c.close)} (${c.volume_ratio}x) → Watch &gt; ${fmtInr(trig)} | Qty ${c.qty} | SL ${fmtInr(c.suggested_stop_loss)}`
-      );
-    }
-  }
-
   return lines.join("\n");
 }
 
@@ -264,8 +217,8 @@ function handleBreadth(deps: BotCommandDeps): string {
 function classifyAlertMethod(alert: AlertRule): { method: string; side: "BUY" | "SELL / STOP" } {
   const notesUp = (alert.notes ?? "").toUpperCase();
   if (alert.condition === "ABOVE") {
-    if (alert.source === "EOD_SCAN" || notesUp.includes("CONFIRMED_AI") || notesUp.includes("AI_WATCH") || notesUp.includes("NEAR_BREAKOUT")) {
-      return { method: "Track 1 Breakout+AI", side: "BUY" };
+    if (alert.source === "EOD_SCAN" || notesUp.includes("CONFIRMED_BREAKOUT") || notesUp.includes("CONFIRMED_AI") || notesUp.includes("AI_WATCH") || notesUp.includes("NEAR_BREAKOUT")) {
+      return { method: "Track 1 Breakout", side: "BUY" };
     }
     return { method: "Manual Watch", side: "BUY" };
   }
@@ -281,56 +234,56 @@ function handleAlerts(deps: BotCommandDeps): string {
   const triggered = all.filter((a) => a.status === "TRIGGERED").slice(-5).reverse();
 
   const lines = [`<b>🔔 Signals &amp; Alerts by Method</b> (${active.length} active)`];
+  lines.push(`\n⚪ <b>Active Price Alerts</b>`);
   if (active.length === 0) {
-    lines.push("No active price triggers. Add via: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>");
+    lines.push("  • None (add: <code>/watch RELIANCE ABOVE 1340 1280 1510</code>)");
   } else {
     for (const a of active) {
       const tag = classifyAlertMethod(a);
       const extras: string[] = [];
       if (a.stop_loss) extras.push(`SL ${fmtInr(a.stop_loss)}`);
       if (a.target) extras.push(`Tgt ${fmtInr(a.target)}`);
-      if (a.notes) extras.push(escHtml(a.notes));
       lines.push(
-        `• [<code>${escHtml(tag.method)}</code> → <b>${tag.side}</b>] <b>${escHtml(a.symbol)}</b> ${escHtml(a.condition)} <b>${fmtInr(a.price)}</b>` +
-          (extras.length ? `\n  ${extras.join(" | ")}` : "")
+        `  • <b>${escHtml(a.symbol)}</b> ${escHtml(a.condition)} <b>${fmtInr(a.price)}</b> [<code>${escHtml(tag.method)}</code> · <b>${tag.side}</b>]` +
+          (extras.length ? `\n    ${extras.join(" | ")}` : "")
       );
     }
   }
 
   if (triggered.length > 0) {
-    lines.push("\n<b>⚡ Recent Price Triggers:</b>");
+    lines.push("\n⚡ <b>Recent Price Triggers</b>");
     for (const t of triggered) {
       const tag = classifyAlertMethod(t);
       const when = t.triggered_at ? ` (${escHtml(formatIstDisplay(t.triggered_at))})` : "";
       lines.push(
-        `• [<code>${escHtml(tag.method)}</code> → <b>${tag.side}</b>] <b>${escHtml(t.symbol)}</b> ${escHtml(t.condition)} ${fmtInr(t.price)}${when}`
+        `  • <b>${escHtml(t.symbol)}</b> ${escHtml(t.condition)} ${fmtInr(t.price)} [<code>${escHtml(tag.method)}</code> · <b>${tag.side}</b>]${when}`
       );
     }
   }
 
   const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const arena = existsSync(arenaPath) ? loadSandboxArena(arenaPath) : null;
-  const arenaEvents: string[] = [];
   if (arena) {
-    for (const key of ["breakout", "pullback", "gemini_research"] as const) {
+    for (const key of ALL_STRATEGY_IDS) {
+      const badge = STRATEGY_BADGES[key];
       const label = STRATEGY_LABELS[key];
       const p = arena.tracks[key].portfolio;
+      const items: string[] = [];
       for (const pos of p.open_positions) {
-        arenaEvents.push(
-          `• [<code>${escHtml(label)}</code> → <b>BUY</b>] <b>${escHtml(pos.symbol)}</b> @ ${fmtInr(pos.entry_price)} (${escHtml(pos.entry_date)})`
+        items.push(
+          `  • <b>${escHtml(pos.symbol)}</b> <b>BUY</b> @ ${fmtInr(pos.entry_price)} (${escHtml(pos.entry_date)})`
         );
       }
       for (const c of p.closed_trades.slice(-2)) {
-        const via = c.exit_reason === "AI_SELL_TREND" ? `${label} Trend` : `${label} ${c.exit_reason}`;
-        arenaEvents.push(
-          `• [<code>${escHtml(via)}</code> → <b>SELL</b>] <b>${escHtml(c.symbol)}</b> @ ${fmtInr(c.exit_price)} (${fmtSignedInr(c.net_pnl_inr)}, ${escHtml(c.exit_date)})`
+        items.push(
+          `  • <b>${escHtml(c.symbol)}</b> <b>SELL</b> @ ${fmtInr(c.exit_price)} (${fmtSignedInr(c.net_pnl_inr)}) <code>${escHtml(c.exit_reason)}</code>`
         );
       }
+      if (items.length > 0) {
+        lines.push(`\n${badge} <b>${escHtml(label)}</b>`);
+        lines.push(...items);
+      }
     }
-  }
-  if (arenaEvents.length > 0) {
-    lines.push("\n<b>🏟️ Recent Arena Method Signals:</b>");
-    lines.push(...arenaEvents.slice(0, 8));
   }
 
   return lines.join("\n");
@@ -348,30 +301,44 @@ async function handleWatch(args: string[], deps: BotCommandDeps): Promise<string
     const arena = existsSync(arenaPath) ? loadSandboxArena(arenaPath) : null;
     const activeAlerts = loadAlerts(alertsPath).filter((a) => a.status === "ACTIVE");
 
-    const watchNotesBySym = new Map<string, string[]>();
-    const addNote = (rawSym: string, note: string) => {
-      const sym = normalizeNseSymbol(rawSym);
-      const list = watchNotesBySym.get(sym) ?? [];
-      list.push(note);
-      watchNotesBySym.set(sym, list);
-    };
+    const uniqueSet = new Set<string>();
+    const sections: Array<{ heading: string; items: Array<{ sym: string; detail: string }> }> = [];
 
-    for (const t of realOpen) {
-      addNote(t.symbol, `Real OPEN (SL ${fmtInr(t.stop_loss)}, Tgt ${fmtInr(t.target)})`);
+    if (realOpen.length > 0) {
+      const items = realOpen.map((t) => {
+        const sym = normalizeNseSymbol(t.symbol);
+        uniqueSet.add(sym);
+        return { sym, detail: `SL ${fmtInr(t.stop_loss)} | Tgt ${fmtInr(t.target)}` };
+      });
+      sections.push({ heading: "💎 <b>Real OPEN</b>", items });
     }
+
     if (arena) {
-      for (const key of ["breakout", "pullback", "gemini_research"] as const) {
-        const label = STRATEGY_LABELS[key];
-        for (const pos of arena.tracks[key].portfolio.open_positions) {
-          addNote(pos.symbol, `${label} (SL ${fmtInr(pos.stop_loss)}, Tgt ${fmtInr(pos.target)})`);
-        }
+      for (const key of ALL_STRATEGY_IDS) {
+        const open = arena.tracks[key].portfolio.open_positions;
+        if (open.length === 0) continue;
+        const items = open.map((pos) => {
+          const sym = normalizeNseSymbol(pos.symbol);
+          uniqueSet.add(sym);
+          return { sym, detail: `SL ${fmtInr(pos.stop_loss)} | Tgt ${fmtInr(pos.target)}` };
+        });
+        sections.push({
+          heading: `${STRATEGY_BADGES[key]} <b>${escHtml(STRATEGY_LABELS[key])}</b>`,
+          items,
+        });
       }
     }
-    for (const a of activeAlerts) {
-      addNote(a.symbol, `Alert ${a.condition} ${fmtInr(a.price)}`);
+
+    if (activeAlerts.length > 0) {
+      const items = activeAlerts.map((a) => {
+        const sym = normalizeNseSymbol(a.symbol);
+        uniqueSet.add(sym);
+        return { sym, detail: `${a.condition} ${fmtInr(a.price)}` };
+      });
+      sections.push({ heading: "⚪ <b>Active Alerts</b>", items });
     }
 
-    const uniqueSyms = Array.from(watchNotesBySym.keys());
+    const uniqueSyms = Array.from(uniqueSet);
     if (uniqueSyms.length === 0) {
       return (
         "<b>👀 Watched Prices (0 unique symbols)</b>\n" +
@@ -381,13 +348,14 @@ async function handleWatch(args: string[], deps: BotCommandDeps): Promise<string
     }
 
     const ltpMap = await resolveLtpMap(uniqueSyms, deps);
-    const lines = [`<b>👀 Watched Unique Symbols</b> (${uniqueSyms.length} across Real + Arena + Alerts)`];
-    for (const sym of uniqueSyms) {
-      const ltp = ltpMap[sym];
-      const rules = (watchNotesBySym.get(sym) ?? []).map((n) => escHtml(n)).join(" | ");
-      lines.push(
-        `• <b>${escHtml(sym)}</b> (${ltp !== undefined ? fmtInr(ltp) : "LTP N/A"})\n  ${rules}`
-      );
+    const lines = [`<b>👀 Watched Unique Symbols</b> (${uniqueSyms.length})`];
+    for (const sec of sections) {
+      lines.push(`\n${sec.heading}`);
+      for (const item of sec.items) {
+        const ltp = ltpMap[item.sym];
+        const ltpStr = ltp !== undefined ? fmtInr(ltp) : "LTP N/A";
+        lines.push(`  • <b>${escHtml(item.sym)}</b> ${ltpStr} | ${escHtml(item.detail)}`);
+      }
     }
     return lines.join("\n");
   }
@@ -620,9 +588,9 @@ function handleLogsTrade(deps: BotCommandDeps, limit: number = 5): string {
         ? `<code>${parsed.pnl >= 0 ? "PROFIT" : "LOSS"}</code> <b>${fmtSignedInr(parsed.pnl)}</b>`
         : "<code>CLOSED</code>";
     lines.push(
-      `• ${pnlText} | <b>${escHtml(r.symbol)}</b> ${r.qty} @ ${fmtInr(Number(r.entry_price))} → ${parsed.exitPriceStr}` +
+      `\n  • ${pnlText} <b>${escHtml(r.symbol)}</b> ×${r.qty} ${fmtInr(Number(r.entry_price))}→${parsed.exitPriceStr}` +
         (parsed.rMultStr ? ` (${parsed.rMultStr})` : "") +
-        `\n  ${escHtml(String(r.updated_at).slice(0, 16))}`
+        `\n    ${escHtml(String(r.updated_at).slice(0, 16))}`
     );
   }
   return lines.join("\n");
@@ -978,6 +946,51 @@ async function handleSellTrade(args: string[], deps: BotCommandDeps): Promise<st
   ].join("\n");
 }
 
+function journalDecisionBadge(decision: string): string {
+  const d = decision.toUpperCase();
+  if (d.includes("WIN") || d.includes("PROFIT")) return "🟢";
+  if (d.includes("LOSS") || d.includes("STOP")) return "🔴";
+  if (d.includes("SKIP") || d.includes("REJECT")) return "🟠";
+  if (d.includes("BUY") || d.includes("ENTRY") || d.includes("APPROVE")) return "🔵";
+  if (d.includes("WATCH") || d.includes("HOLD")) return "🟡";
+  return "⚪";
+}
+
+function formatJournalEntryBlock(e: {
+  symbol: string;
+  decision: string;
+  timestamp: string;
+  summary: string;
+}): string {
+  const badge = journalDecisionBadge(e.decision);
+  const dateStr = e.timestamp.slice(0, 10);
+  const m = e.summary.match(
+    /^\[(SANDBOX|REAL)\]\s+\S+(?:\s+×(\d+))?\s+(\S+)\s+after\s+(\d+)d\s+\(([\d.]+)\s*->\s*([\d.]+),\s*Net\s*₹(-?[\d.]+),\s*(-?[\d.]+)R\)\.(?:\s*Lesson:\s*(.+))?$/
+  );
+
+  if (!m) {
+    return (
+      `\n${badge} <b>${escHtml(e.decision)}</b> (${escHtml(dateStr)})\n` +
+      `  • <b>${escHtml(e.symbol)}</b> — ${escHtml(e.summary.slice(0, 140))}`
+    );
+  }
+
+  const [, src, qty, reason, days, entryPx, exitPx, netPnlRaw, rRaw, lesson] = m;
+  const netPnl = Number(netPnlRaw);
+  const rVal = Number(rRaw);
+  const qtyStr = qty ? ` ×${qty}` : "";
+  const rStr = `${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R`;
+  const lines = [
+    `\n${badge} <b>${escHtml(e.decision)}</b> · ${escHtml(src)} (${escHtml(dateStr)})`,
+    `  • <b>${escHtml(e.symbol)}</b>${qtyStr}  <b>${fmtSignedInr(netPnl)}</b> (${rStr}, ${days}d)`,
+    `    ₹${Number(entryPx).toFixed(0)}→₹${Number(exitPx).toFixed(0)} · <code>${escHtml(reason)}</code>`,
+  ];
+  if (lesson && lesson.trim()) {
+    lines.push(`    <i>${escHtml(lesson.trim().slice(0, 140))}</i>`);
+  }
+  return lines.join("\n");
+}
+
 function handleJournal(args: string[], deps: BotCommandDeps): string {
   const query = args[0]?.trim();
   const entries = query
@@ -989,14 +1002,11 @@ function handleJournal(args: string[], deps: BotCommandDeps): string {
     : queryJournal({ journalPath: deps.journalPath ?? DEFAULT_JOURNAL_PATH, limit: 5 });
 
   if (entries.length === 0) {
-    return "<b>📓 Trader Journal</b>\nNo matching entries found.";
+    return "<b>📓 Trader Journal</b> (0)\n\n⚪ No matching entries yet.";
   }
   const lines = [`<b>📓 Trader Journal</b> (latest ${entries.length})`];
   for (const e of entries) {
-    lines.push(
-      `• <b>${escHtml(e.symbol)}</b> [<code>${escHtml(e.decision)}</code>] (${escHtml(e.timestamp.slice(0, 10))})\n` +
-        `  ${escHtml(e.summary.slice(0, 180))}`
-    );
+    lines.push(formatJournalEntryBlock(e));
   }
   return lines.join("\n");
 }
@@ -1033,14 +1043,16 @@ async function handleStatus(deps: BotCommandDeps): Promise<string> {
 
   return [
     `<b>🩺 agy-swing System Status</b>`,
-    `IST Time: <code>${escHtml(formatIstDisplay(new Date()))}</code>`,
-    `NSE Market: <b>${isNseMarketHours() ? "OPEN" : "CLOSED"}</b>`,
-    `Watchlist: ${watchlistCount} symbols | DuckDB: ${stats?.syms ?? 0} syms, ${stats?.rows ?? 0} bars`,
-    `Data Range: <code>${escHtml(stats?.min_d ?? "N/A")}</code> → <code>${escHtml(stats?.max_d ?? "N/A")}</code>`,
-    `Open Trades: ${openCount}/${MAX_OPEN_POSITIONS} | Active Alerts: ${activeAlerts}`,
-    `Static IP: <code>${escHtml(ipStr)}</code>`,
-    `Local IP: <code>${escHtml(formatLocalIps(localIps))}</code>`,
-    `Battery: ${batteryStr}`,
+    `\n⏱ <b>Market &amp; Data</b>`,
+    `  • IST Time: <code>${escHtml(formatIstDisplay(new Date()))}</code>`,
+    `  • NSE Market: <b>${isNseMarketHours() ? "OPEN" : "CLOSED"}</b>`,
+    `  • Watchlist: ${watchlistCount} | DuckDB: ${stats?.syms ?? 0} syms, ${stats?.rows ?? 0} bars`,
+    `  • Range: <code>${escHtml(stats?.min_d ?? "N/A")}</code> → <code>${escHtml(stats?.max_d ?? "N/A")}</code>`,
+    `  • Open Trades: ${openCount}/${MAX_OPEN_POSITIONS} | Active Alerts: ${activeAlerts}`,
+    `\n🌐 <b>Network &amp; Power</b>`,
+    `  • Static IP: <code>${escHtml(ipStr)}</code>`,
+    `  • Local IP: <code>${escHtml(formatLocalIps(localIps))}</code>`,
+    `  • Battery: ${batteryStr}`,
   ].join("\n");
 }
 
@@ -1230,7 +1242,7 @@ export async function handleTelegramCommand(
     case "arenareset": {
       const arenaPath = deps.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
       const fresh = resetSandboxArena(arenaPath);
-      return `<b>🔄 3-Metric Arena Reset</b>\nAll 3 tracks reset to <b>${fmtInr(fresh.starting_capital_inr)}</b>.`;
+      return `<b>🔄 ${ALL_STRATEGY_IDS.length}-Metric Arena Reset</b>\nAll ${ALL_STRATEGY_IDS.length} tracks reset to <b>${fmtInr(fresh.starting_capital_inr)}</b>.`;
     }
     case "preclose": {
       const res = deps.runPreCloseFn
@@ -1243,8 +1255,6 @@ export async function handleTelegramCommand(
           });
       return `<b>⏰ Pre-Close Check Complete</b>\nDate: ${escHtml(res.as_of_date)} | Regime: <b>${escHtml(res.regime)}</b>`;
     }
-    case "scan":
-      return handleScan(deps);
     case "explain":
       return handleAnalystCommand("explain", args, deps);
     case "ask":

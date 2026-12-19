@@ -1,34 +1,29 @@
 import { parseArgs } from "node:util";
 import {
-  evaluateCandidatesWithAi,
   fetchStockNewsHeadlines,
   generateAndLogTradePostMortem,
-  recordAiShadowDecisions,
-  updateAiShadowOutcomes,
-  type AiCandidateEvaluation,
-  type AiFilterResult,
   type callGemini,
 } from "./ai_analyst.ts";
 import {
-  DEFAULT_AI_SHADOW_PATH,
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
   DEFAULT_JOURNAL_PATH,
   DEFAULT_SANDBOX_ARENA_PATH,
   DEFAULT_WATCHLIST_PATH,
+  getIstParts,
+  isWithinIstWindow,
   loadEnvFile,
 } from "./common.ts";
 import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
 import { runEodScan, type ScanCandidate } from "./eod_scan.ts";
-import { fetchOpenTrades } from "./hold_guard.ts";
 import { ingestWatchlist, loadWatchlist } from "./ingest_eod.ts";
 import { syncEodWatchAlerts } from "./manage_alerts.ts";
 import { sendTelegramMessage } from "./notify.ts";
 import {
-  getArenaOpenPositions,
   runSandboxArenaEodCycle,
   type ArenaComparisonSummary,
 } from "./sandbox_arena.ts";
+import { ALL_STRATEGY_IDS, STRATEGY_BADGES } from "./strategies/registry.ts";
 import { computeMarketBreadth } from "../.agents/skills/market-breadth-analyzer/scripts/breadth.ts";
 import { escHtml as esc } from "./utils/format.ts";
 import { round2 } from "./utils/math.ts";
@@ -76,7 +71,6 @@ export async function runEodPipeline(options?: {
   const watchlistPath = options?.watchlistPath ?? DEFAULT_WATCHLIST_PATH;
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
-  const shadowPath = options?.shadowPath ?? DEFAULT_AI_SHADOW_PATH;
   const journalPath = options?.journalPath ?? DEFAULT_JOURNAL_PATH;
   const notifyFn = options?.notifyFn ?? sendTelegramMessage;
   const sandboxEnabled =
@@ -113,16 +107,7 @@ export async function runEodPipeline(options?: {
     for (const r of latestRows) eodPriceMap[r.symbol] = Number(r.close);
   }
 
-  // 1. Update open AI A/B shadow outcomes before running today's scan
-  if (sandboxEnabled && breadth.as_of_date) {
-    updateAiShadowOutcomes({
-      eodPriceMap,
-      asOfDate: breadth.as_of_date,
-      shadowPath,
-    });
-  }
-
-  // 2. Deterministic EOD scan: confirmed breakouts (>=1.25x vol) + near-breakouts (>=1.05x vol)
+  // 1. Deterministic EOD scan: confirmed breakouts (>=1.25x vol) + near-breakouts (>=1.05x vol)
   const confirmedPool = runEodScan({
     db,
     symbols,
@@ -140,68 +125,21 @@ export async function runEodPipeline(options?: {
 
   const allowNewWatches = breadth.regime !== "DEFENSIVE" && breadth.regime !== "NO_DATA";
 
-  // 3. Second-stage Gemini setup, trap, sector-overlap & news filter on top 3-6 confirmed setups
-  const realOpenSyms = fetchOpenTrades(db).map((t) => t.symbol);
-  const sbxOpenSyms = sandboxEnabled
-    ? getArenaOpenPositions(arenaPath, "breakout").map((p) => p.symbol)
-    : [];
-  const openSymbols = Array.from(new Set([...realOpenSyms, ...sbxOpenSyms]));
-
-  let aiFilter: AiFilterResult | null = null;
-  const aiEvalMap = new Map<string, AiCandidateEvaluation>();
-  if (allowNewWatches && !options?.skipAi && confirmedPool.length > 0) {
-    const topConfirmed = confirmedPool.slice(0, 6);
-    const candlesBySymbol = loadCandlesBySymbol(
-      db,
-      topConfirmed.map((c) => c.symbol)
-    );
-    aiFilter = await evaluateCandidatesWithAi({
-      candidates: topConfirmed,
-      candlesBySymbol,
-      openSymbols,
-      regime: breadth.regime,
-      pctAbove20Dma: breadth.pct_above_20dma,
-      pctAbove50Dma: breadth.pct_above_50dma,
-      journalPath,
-      geminiFn: options?.geminiFn,
-      fetchNewsFn: options?.fetchNewsFn,
-    });
-    for (const ev of aiFilter.evaluations) {
-      aiEvalMap.set(ev.symbol, ev);
-    }
-    if (breadth.as_of_date) {
-      recordAiShadowDecisions({
-        date: breadth.as_of_date,
-        regime: breadth.regime,
-        candidates: topConfirmed,
-        evaluations: aiFilter.evaluations,
-        shadowPath,
-      });
-    }
-  }
-
-  // Only APPROVE'd setups enter sandbox & top watch sync (fallback defaults to APPROVE)
-  const approvedConfirmed = confirmedPool.filter((c) => {
-    const ev = aiEvalMap.get(c.symbol);
-    return !ev || ev.decision === "APPROVE";
-  });
-  const watchOnlyConfirmed = confirmedPool.filter((c) => aiEvalMap.get(c.symbol)?.decision === "WATCH");
-
+  // Pure deterministic breakout track: no AI filter/gating on confirmed or near breakouts
   const watchPool = [
-    ...approvedConfirmed.map((c) => ({
+    ...confirmedPool.map((c) => ({
       symbol: c.symbol,
       price: c.close,
       stopLoss: c.suggested_stop_loss,
       target: c.suggested_target,
-      notes: `CONFIRMED_AI_OK score=${c.score} vol=${c.volume_ratio}x`,
+      notes: `CONFIRMED_BREAKOUT score=${c.score} vol=${c.volume_ratio}x`,
     })),
-    ...watchOnlyConfirmed.map((c) => buildBreakoutWatchAlert(c, "AI_WATCH")),
     ...nearWatches.map((c) => buildBreakoutWatchAlert(c, "NEAR_BREAKOUT_WATCH")),
   ].slice(0, syncCount);
 
   const syncedAlerts = allowNewWatches ? syncEodWatchAlerts(watchPool, alertsPath) : [];
 
-  // 4. Run 3-Metric Sandbox Arena EOD cycle (Track 1 = Breakout+AI+Intra uses AI-approved breakouts)
+  // 2. Run Sandbox Arena EOD cycle (Track 1 = Breakout, Tracks 2-6 = Pullback, Gemini, VCP, RSI-2, Flag)
   let sandboxSummary: Record<string, unknown> | null = null;
   let arenaSummary: ArenaComparisonSummary | null = null;
   let postMortemsLogged = 0;
@@ -213,13 +151,37 @@ export async function runEodPipeline(options?: {
       minVolRatio: 0.9,
       strategy: "pullback",
     });
+    const vcpSqueezePool = runEodScan({
+      db,
+      symbols,
+      topN: 6,
+      minVolRatio: 1.2,
+      strategy: "vcp_squeeze",
+    });
+    const rsi2ReversionPool = runEodScan({
+      db,
+      symbols,
+      topN: 6,
+      minVolRatio: 0.85,
+      strategy: "rsi2_reversion",
+    });
+    const flagMomentumPool = runEodScan({
+      db,
+      symbols,
+      topN: 6,
+      minVolRatio: 1.15,
+      strategy: "flag_momentum",
+    });
     const allCandlesBySymbol = loadCandlesBySymbol(db, symbols);
     const arenaRes = await runSandboxArenaEodCycle({
       candlesBySymbol: allCandlesBySymbol,
       ltpMap: eodPriceMap,
       breadth,
-      breakoutCandidates: approvedConfirmed,
+      breakoutCandidates: confirmedPool,
       pullbackCandidates: pullbackPool,
+      vcpSqueezeCandidates: vcpSqueezePool,
+      rsi2ReversionCandidates: rsi2ReversionPool,
+      flagMomentumCandidates: flagMomentumPool,
       arenaPath,
       journalPath,
       skipAi: options?.skipAi,
@@ -228,11 +190,9 @@ export async function runEodPipeline(options?: {
     });
     arenaSummary = arenaRes.summary;
 
-    const allClosed = [
-      ...arenaRes.closed_trades_by_track.breakout,
-      ...arenaRes.closed_trades_by_track.pullback,
-      ...arenaRes.closed_trades_by_track.gemini_research,
-    ];
+    const allClosed = ALL_STRATEGY_IDS.flatMap(
+      (id) => arenaRes.closed_trades_by_track[id] ?? []
+    );
     for (const t of allClosed) {
       await generateAndLogTradePostMortem({
         symbol: t.symbol,
@@ -266,63 +226,32 @@ export async function runEodPipeline(options?: {
     };
   }
 
-  const digestConfirmed = (approvedConfirmed.length > 0 ? approvedConfirmed : confirmedPool).slice(
-    0,
-    digestCount
-  );
+  const digestConfirmed = confirmedPool.slice(0, digestCount);
   const digestNear = nearWatches.slice(0, 3);
   const lines = [
-    `<b>📊 agy-swing EOD Scan</b> (${esc(breadth.as_of_date ?? "N/A")})`,
-    `Regime: <b>${esc(breadth.regime)}</b> | &gt;20DMA: ${breadth.pct_above_20dma}% | &gt;50DMA: ${breadth.pct_above_50dma}%`,
-    `Evaluated ${breadth.symbols_evaluated}/${symbols.length} stocks | Synced ${syncedAlerts.length} watches to alerts.json`,
+    `<b>📊 EOD</b> (${esc(breadth.as_of_date ?? "N/A")} | <b>${esc(breadth.regime)}</b> | &gt;20D ${breadth.pct_above_20dma}% · &gt;50D ${breadth.pct_above_50dma}% | ${syncedAlerts.length} watches)`,
   ];
 
-  if (aiFilter) {
-    lines.push(
-      aiFilter.used_ai
-        ? `🤖 AI Filter (<code>${esc(aiFilter.model)}</code>, ${aiFilter.latency_ms}ms): ${approvedConfirmed.length} APPROVE / ${watchOnlyConfirmed.length} WATCH / ${confirmedPool.slice(0, 6).length - approvedConfirmed.length - watchOnlyConfirmed.length} SKIP`
-        : `🤖 AI Filter Fallback (${esc(aiFilter.fallback_reason ?? "unavailable")}) — deterministic order preserved`
-    );
-  }
-
   if (!allowNewWatches) {
-    lines.push("\n🛡️ <b>DEFENSIVE Regime:</b> Avoiding fresh breakout watches; protect open GTT stops.");
+    lines.push("🛡️ DEFENSIVE — no fresh breakout watches.");
   } else {
     if (digestConfirmed.length > 0) {
-      lines.push("\n<b>🚀 Top Breakout Setups (&gt;=1.25x vol):</b>");
+      lines.push("\n<b>🚀 Breakouts:</b>");
       for (const [idx, c] of digestConfirmed.entries()) {
-        const ev = aiEvalMap.get(c.symbol);
-        const aiTag = ev ? ` | 🤖 ${ev.decision} (${ev.confidence}/10)` : "";
-        const aiLine = ev ? `\n  <i>${esc(ev.thesis)}</i>` : "";
         lines.push(
-          `<b>#${idx + 1} ${esc(c.symbol)}</b> (Score ${c.score}, ${c.volume_ratio}x vol${esc(aiTag)})\n` +
-            `Entry ₹${c.close} | Qty ${c.qty} | SL ₹${c.suggested_stop_loss} | Target ₹${c.suggested_target} | Risk ₹${c.max_risk_inr}` +
-            aiLine
+          `#${idx + 1} <b>${esc(c.symbol.replace(/\.NS$/, ""))}</b> ₹${c.close} ×${c.qty} | SL ₹${c.suggested_stop_loss} Tgt ₹${c.suggested_target} | ${c.volume_ratio}x`
         );
       }
     } else {
-      lines.push("\nNo confirmed &gt;=1.25x volume breakouts today.");
-    }
-
-    const aiSkipped = confirmedPool
-      .slice(0, 6)
-      .filter((c) => aiEvalMap.get(c.symbol)?.decision === "SKIP");
-    if (aiSkipped.length > 0) {
-      lines.push("\n<b>🚫 AI Trap/Overlap Skips (Shadow-Tracked):</b>");
-      for (const c of aiSkipped) {
-        const ev = aiEvalMap.get(c.symbol)!;
-        lines.push(
-          `• <b>${esc(c.symbol)}</b> (${ev.confidence}/10) — ${esc(ev.risk_flags.join(", ") || ev.thesis)}`
-        );
-      }
+      lines.push("Breakouts: 0 (&gt;=1.25x vol)");
     }
 
     if (digestNear.length > 0) {
-      lines.push("\n<b>👀 Near-Breakout Watchlist (1.05x–1.24x vol):</b>");
+      lines.push("\n<b>👀 Near:</b>");
       for (const c of digestNear) {
         const triggerPx = round2(c.close * 1.005);
         lines.push(
-          `• <b>${esc(c.symbol)}</b> Close ₹${c.close} (${c.volume_ratio}x vol) → Watch &gt; ₹${triggerPx} | Qty ${c.qty} | SL ₹${c.suggested_stop_loss} | Tgt ₹${c.suggested_target}`
+          `• <b>${esc(c.symbol.replace(/\.NS$/, ""))}</b> &gt;₹${triggerPx} ×${c.qty} | SL ₹${c.suggested_stop_loss} Tgt ₹${c.suggested_target} (${c.volume_ratio}x)`
         );
       }
     }
@@ -330,11 +259,21 @@ export async function runEodPipeline(options?: {
 
   if (arenaSummary) {
     const t = arenaSummary.tracks;
-    const fmtTrack = (m: typeof t.breakout) =>
-      `${m.label}: ₹${m.equity_inr.toFixed(0)} (${m.net_return_pct >= 0 ? "+" : ""}${m.net_return_pct.toFixed(1)}%, ${m.closed_trades}T)`;
-    lines.push(
-      `\n<b>🏟️ 3-Metric Arena:</b> ${fmtTrack(t.breakout)} | ${fmtTrack(t.pullback)} | ${fmtTrack(t.gemini_research)} [<code>${esc(arenaSummary.gemini_reliability.reliability_status)}</code>]`
-    );
+    const shortLabels: Record<string, string> = {
+      breakout: "1. Brk",
+      pullback: "2. Pullback",
+      gemini_research: "3. Gemini",
+      vcp_squeeze: "4. VCP",
+      rsi2_reversion: "5. RSI-2",
+      flag_momentum: "6. Flag",
+    };
+    lines.push(`\n<b>🏟️ Arena:</b>`);
+    for (const id of ALL_STRATEGY_IDS) {
+      const m = t[id];
+      const lbl = shortLabels[m.track] ?? m.label;
+      const pct = `${m.net_return_pct >= 0 ? "+" : ""}${m.net_return_pct.toFixed(1)}%`;
+      lines.push(`\n${STRATEGY_BADGES[id]} <b>${lbl}</b>: ₹${m.equity_inr.toFixed(0)} (${pct}, ${m.open_count}o/${m.closed_trades}c)`);
+    }
   }
 
   const notifyRes = options?.skipNotify
@@ -344,7 +283,7 @@ export async function runEodPipeline(options?: {
   return {
     ingest: ingestSummary,
     breadth,
-    ai_filter: aiFilter,
+    ai_filter: null,
     sandbox: sandboxSummary,
     sandbox_arena: arenaSummary,
     top_candidates: digestConfirmed,
@@ -362,8 +301,19 @@ if (import.meta.main) {
       alerts: { type: "string", default: DEFAULT_ALERTS_PATH },
       "skip-ingest": { type: "boolean", default: false },
       "skip-ai": { type: "boolean", default: false },
+      scheduled: { type: "boolean", default: false },
     },
   });
+
+  if (values.scheduled && !isWithinIstWindow(17, 0, 17, 45)) {
+    console.log(
+      JSON.stringify({
+        skipped: "outside EOD window (Mon-Fri 17:00-17:45 IST)",
+        ist: getIstParts().iso,
+      })
+    );
+    process.exit(0);
+  }
 
   const result = await runEodPipeline({
     dbPath: values.db,

@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  compactHeadlines,
+  formatCompactBars,
+  summarizeRecentBars,
+} from "../scripts/ai/candle_summary.ts";
+import {
   evaluateHoldingsSellOrHoldWithAi,
   followUpTenStocksWithNews,
   requestGeminiTenStockShortlist,
@@ -348,11 +353,15 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
           "SBIN.NS": sbinProfitPx,
         }),
       });
-      expect(tgReply).toContain("3-Metric Arena Holdings &amp; Scores");
-      expect(tgReply).toContain("1. Breakout+AI+Intra");
+      expect(tgReply).toContain("6-Metric Arena Holdings &amp; Scores");
+      expect(tgReply).toContain("1. Breakout");
       expect(tgReply).toContain("2. Pullback");
       expect(tgReply).toContain("3. Gemini 10+News+AI");
-      expect(tgReply).toContain("Gemini Reliability Scorecard");
+      expect(tgReply).toContain("4. VCP Squeeze");
+      expect(tgReply).toContain("5. RSI-2 Reversion");
+      expect(tgReply).toContain("6. Flag Momentum");
+      expect(tgReply).not.toContain("Gemini Reliability Scorecard");
+      expect(tgReply).not.toContain("COLLECTING_DATA");
       expect(tgReply).toContain("SBIN.NS");
 
       // /arenatrade & /logsarena replace legacy /arena + /arenatrades
@@ -364,7 +373,7 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
           "WIPRO.NS": pbCand!.close + 4,
         }),
       });
-      expect(arenaTradeOut).toContain("3-Metric Arena Holdings &amp; Scores");
+      expect(arenaTradeOut).toContain("6-Metric Arena Holdings &amp; Scores");
       expect(arenaTradeOut).toContain("TATASTEEL.NS");
       expect(arenaTradeOut).toContain("WIPRO.NS");
 
@@ -373,7 +382,7 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
       expect(logsArenaOut).toContain("SBIN.NS");
       expect(logsArenaOut).toContain("PROFIT");
 
-      // Intraday watcher cycle opens slot #2 on Track 1 (Breakout+AI+Intra)
+      // Intraday watcher cycle opens slot #2 on Track 1 (Breakout)
       const intraRes = runArenaBreakoutIntradayCycle({
         arenaPath,
         asOfDate: "2026-12-08",
@@ -512,7 +521,7 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
       expect(watchDefault).toContain("INFY.NS");
 
       const alertsOut = await handleTelegramCommand("/alerts", baseDeps);
-      expect(alertsOut).toContain("Track 1 Breakout+AI");
+      expect(alertsOut).toContain("Track 1 Breakout");
       expect(alertsOut).toContain("BUY");
 
       const addSell = await handleTelegramCommand("/addTrade SELL SBIN 540", baseDeps);
@@ -523,5 +532,31 @@ describe("Gemini 10-stock research, sell/hold advisor & 3-metric Sandbox Arena",
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("compact bar and headline helpers shrink AI prompt payloads without losing OHLCV/news signal", () => {
+    const candles = makeBreakoutCandles(12, 340);
+    const compactBars = formatCompactBars(candles, 8);
+    const legacyJson = JSON.stringify(summarizeRecentBars(candles, 12));
+
+    expect(compactBars).toHaveLength(8);
+    expect(compactBars[0]).toMatch(/^\d{2}-\d{2}\|\d+(\.\d+)?\|\d+(\.\d+)?\|\d+(\.\d+)?\|\d+(\.\d+)?\|\d+(\.\d+)?k?\|\d+\|\d+$/);
+    expect(JSON.stringify(compactBars).length).toBeLessThan(legacyJson.length * 0.4);
+
+    const trimmed = compactHeadlines(
+      [
+        "SBIN Q3 net profit surges 24% YoY on strong credit growth - The Economic Times",
+        "Short title - Mint",
+        "Very long headline ".repeat(10).trim(),
+        "Fourth headline should be dropped",
+      ],
+      3,
+      90
+    );
+    expect(trimmed).toHaveLength(3);
+    expect(trimmed[0]).toBe("SBIN Q3 net profit surges 24% YoY on strong credit growth");
+    expect(trimmed[1]).toBe("Short title - Mint");
+    expect(trimmed[2].length).toBeLessThanOrEqual(90);
+    expect(trimmed[2].endsWith("…")).toBe(true);
   });
 });

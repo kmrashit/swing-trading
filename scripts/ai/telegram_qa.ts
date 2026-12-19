@@ -11,7 +11,7 @@ import {
   queryJournal,
   type JournalEntry,
 } from "../../.agents/skills/trader-memory-core/scripts/journal.ts";
-import { summarizeRecentBars } from "./candle_summary.ts";
+import { compactHeadlines, formatCompactBars } from "./candle_summary.ts";
 import { callGemini, stripJsonFences } from "./gemini_client.ts";
 import { fetchStockNewsHeadlines } from "./news_rss.ts";
 
@@ -39,28 +39,28 @@ export async function generateAndLogTradePostMortem(params: {
   const sym = normalizeNseSymbol(params.symbol);
   const outcomeTag = params.netPnlInr >= 0 ? "win" : "loss";
   let summary =
-    `[${params.source}] ${sym} ${params.exitReason} after ${params.daysHeld}d ` +
+    `[${params.source}] ${sym} ×${params.qty} ${params.exitReason} after ${params.daysHeld}d ` +
     `(${params.entryPrice.toFixed(2)} -> ${params.exitPrice.toFixed(2)}, ` +
     `Net ₹${params.netPnlInr.toFixed(2)}, ${params.rMultiple.toFixed(2)}R).`;
   let tags = [params.source.toLowerCase(), outcomeTag, params.exitReason.toLowerCase()];
 
   const prompt =
-    "Write a concise 1-2 sentence post-mortem lesson for an NSE CNC swing trade (max 220 chars) " +
-    "and 2-4 lowercase tags.\n" +
+    "Write 1-2 sentence NSE CNC post-mortem lesson (<=220 chars) + 2-4 lowercase tags.\n" +
     'Return STRICT JSON: {"lesson":"...","tags":["..."]}\n' +
     JSON.stringify({
-      symbol: sym,
-      source: params.source,
-      entry_date: params.entryDate,
-      exit_date: params.exitDate,
-      entry_price: params.entryPrice,
-      exit_price: params.exitPrice,
-      net_pnl_inr: params.netPnlInr,
-      r_multiple: params.rMultiple,
-      days_held: params.daysHeld,
-      exit_reason: params.exitReason,
+      sym,
+      src: params.source,
+      qty: params.qty,
+      in: params.entryDate,
+      out: params.exitDate,
+      entry: params.entryPrice,
+      exit: params.exitPrice,
+      netPnl: params.netPnlInr,
+      r: params.rMultiple,
+      days: params.daysHeld,
+      why: params.exitReason,
       regime: params.regime,
-      notes: params.notes ?? "",
+      ...(params.notes ? { notes: params.notes.slice(0, 120) } : {}),
     });
 
   const geminiFn = params.geminiFn ?? callGemini;
@@ -196,34 +196,35 @@ export async function answerTelegramAnalystQuery(params: {
         }`
     );
 
+    const news = compactHeadlines(headlines, 3, 90);
     stockContexts.push({
-      symbol: sym,
+      sym,
       ltp: round2(ltp),
-      last_eod_close: round2(lastClose),
+      eodC: round2(lastClose),
       dma20,
       dma50,
-      prior_15d_high: prior15High,
-      volume_ratio: volRatio,
-      sizing_check: sizing
+      h15: prior15High,
+      volR: volRatio,
+      sizing: sizing
         ? {
             approved: sizing.approved,
-            reason: sizing.reason,
+            ...(sizing.approved ? {} : { reason: sizing.reason }),
             qty: sizing.qty,
-            stop_loss: sizing.stop_loss,
-            target: sizing.target,
-            max_risk_inr: sizing.max_risk_inr,
+            sl: sizing.stop_loss,
+            tgt: sizing.target,
+            risk: sizing.max_risk_inr,
             gross_rr: sizing.risk_reward_ratio,
             net_rr: sizing.net_risk_reward_ratio,
           }
         : null,
-      recent_15_bars: summarizeRecentBars(candles, 15),
-      news_headlines: headlines,
+      bars: formatCompactBars(candles, 10),
+      ...(news.length > 0 ? { news } : {}),
     });
   }
 
   const recentLessons = queryJournal({
     journalPath: params.journalPath ?? DEFAULT_JOURNAL_PATH,
-    limit: 5,
+    limit: 3,
   });
 
   const deterministic_summary = [
@@ -232,18 +233,24 @@ export async function answerTelegramAnalystQuery(params: {
     ...mathSummaries,
   ].join("\n");
 
+  const contextPayload: Record<string, unknown> = {
+    regime: `${params.breadth.regime} (>20DMA:${params.breadth.pct_above_20dma}%, >50DMA:${params.breadth.pct_above_50dma}%)`,
+    cash: round2(params.availableCashInr),
+    ...(params.openSymbols.length > 0
+      ? { open: params.openSymbols.map((s) => s.replace(/\.NS$/, "")) }
+      : {}),
+    ...(stockContexts.length > 0 ? { stocks: stockContexts } : {}),
+    ...(recentLessons.length > 0
+      ? { lessons: recentLessons.map((l) => l.summary.slice(0, 120)) }
+      : {}),
+  };
+
   const prompt =
-    "You are the user's NSE CNC swing trading co-pilot (₹5,000 capital, ₹100 max risk, max 2 slots, 1:2.5 min R:R, 3-15d hold).\n" +
-    "Answer concisely in plain text (max 900 chars, bullet points ok, no markdown tables). " +
-    "Always obey sizing_check.approved: only say sizing rejected the trade if sizing_check.approved is false; if approved is true, note both gross_rr and net_rr (after Zerodha DP/STT fees) and also evaluate technical trend/breakout quality (e.g., whether price is above 20DMA/50DMA and prior_15d_high).\n\n" +
-    `User query: ${params.queryText}\n\n` +
-    JSON.stringify({
-      breadth: params.breadth,
-      open_positions: params.openSymbols,
-      available_cash_inr: round2(params.availableCashInr),
-      stocks: stockContexts,
-      recent_lessons: recentLessons.map((l) => l.summary),
-    });
+    "NSE CNC swing co-pilot (₹5k cap, ₹100 risk, max 2 slots, 1:2.5 min R:R, 3-15d hold). bars=MM-DD|O|H|L|C|Vol|UW%|CIR%.\n" +
+    "Reply concisely in plain text (<=900 chars, bullets ok, no markdown tables). " +
+    "Obey sizing.approved: only say rejected if sizing.approved is false; if true, note gross_rr & net_rr (after Zerodha fees) and evaluate trend/breakout vs dma20/dma50/h15.\n" +
+    `Query: ${params.queryText}\n` +
+    JSON.stringify(contextPayload);
 
   const geminiFn = params.geminiFn ?? callGemini;
   const res = await geminiFn({ prompt, jsonMode: false, maxOutputTokens: 450, timeoutMs: 8000 });

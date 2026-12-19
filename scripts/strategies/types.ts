@@ -3,18 +3,40 @@ import { loadEnvFile } from "../common.ts";
 import { type DailyCandle, type ScanCandidate } from "../eod_scan.ts";
 import { type SandboxClosedTrade, type SandboxPortfolio } from "../sandbox.ts";
 
-export type StrategyId = "breakout" | "pullback" | "gemini_research";
+export type StrategyId =
+  | "breakout"
+  | "pullback"
+  | "gemini_research"
+  | "vcp_squeeze"
+  | "rsi2_reversion"
+  | "flag_momentum";
 
 export const ALL_STRATEGY_IDS: readonly StrategyId[] = [
   "breakout",
   "pullback",
   "gemini_research",
+  "vcp_squeeze",
+  "rsi2_reversion",
+  "flag_momentum",
 ] as const;
 
 export const STRATEGY_LABELS: Record<StrategyId, string> = {
-  breakout: "1. Breakout+AI+Intra",
+  breakout: "1. Breakout",
   pullback: "2. Pullback",
   gemini_research: "3. Gemini 10+News+AI",
+  vcp_squeeze: "4. VCP Squeeze",
+  rsi2_reversion: "5. RSI-2 Reversion",
+  flag_momentum: "6. Flag Momentum",
+};
+
+/** Distinct colored heading markers for Telegram (HTML has no CSS text color). */
+export const STRATEGY_BADGES: Record<StrategyId, string> = {
+  breakout: "🔵",
+  pullback: "🟢",
+  gemini_research: "🟣",
+  vcp_squeeze: "🟠",
+  rsi2_reversion: "🟡",
+  flag_momentum: "🔴",
 };
 
 export interface ArenaTrackStateLike {
@@ -68,6 +90,9 @@ export interface StrategyCycleContext {
   breadth: StrategyBreadthInfo;
   breakoutCandidates: ScanCandidate[];
   pullbackCandidates: ScanCandidate[];
+  vcpSqueezeCandidates?: ScanCandidate[];
+  rsi2ReversionCandidates?: ScanCandidate[];
+  flagMomentumCandidates?: ScanCandidate[];
   journalPath?: string;
   skipAi?: boolean;
   newsBySymbol?: Record<string, string[]>;
@@ -86,7 +111,7 @@ export interface StrategyTrackPlugin {
 
 /**
  * Parses `ENABLED_STRATEGIES` (comma-separated list of strategy IDs, or "all").
- * Defaults to all 3 strategies enabled when unset or empty.
+ * Defaults to all registered strategies enabled when unset or empty.
  */
 export function parseEnabledStrategies(
   override?: readonly StrategyId[] | string

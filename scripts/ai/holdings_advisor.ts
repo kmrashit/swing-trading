@@ -2,7 +2,7 @@ import { calculateZerodhaCncSellCharges } from "../charges.ts";
 import { mapWithConcurrency, normalizeNseSymbol } from "../common.ts";
 import { type DailyCandle } from "../eod_scan.ts";
 import { round2 } from "../utils/math.ts";
-import { summarizeRecentBars } from "./candle_summary.ts";
+import { compactHeadlines, formatCompactBars } from "./candle_summary.ts";
 import { DEFAULT_GEMINI_MODEL, callGemini, stripJsonFences } from "./gemini_client.ts";
 import { fetchStockNewsHeadlines } from "./news_rss.ts";
 
@@ -69,27 +69,27 @@ export async function evaluateHoldingsSellOrHoldWithAi(params: {
     const estSellFee = calculateZerodhaCncSellCharges(proceeds).total_inr;
     const netPnl = round2((h.current_price - h.entry_price) * h.qty - h.buy_charges_inr - estSellFee);
     holdingMeta.set(h.symbol, { days_held: h.days_held, net_pnl: netPnl });
+    const news = compactHeadlines(newsBySymbol?.[h.symbol], 3, 90);
     return {
-      symbol: h.symbol,
+      sym: h.symbol,
       qty: h.qty,
-      entry_price: h.entry_price,
-      current_price: h.current_price,
-      stop_loss: h.stop_loss,
-      target: h.target,
-      days_held: h.days_held,
-      unrealized_net_pnl_inr: netPnl,
-      recent_12_bars: summarizeRecentBars(params.candlesBySymbol.get(h.symbol) ?? [], 12),
-      news_headlines: newsBySymbol?.[h.symbol] ?? [],
+      entry: h.entry_price,
+      ltp: h.current_price,
+      sl: h.stop_loss,
+      tgt: h.target,
+      days: h.days_held,
+      netPnl,
+      bars: formatCompactBars(params.candlesBySymbol.get(h.symbol) ?? [], 8),
+      ...(news.length > 0 ? { news } : {}),
     };
   });
 
   const prompt =
-    "You are an NSE CNC swing portfolio advisor (3-15 day holds, Zerodha CNC fees ~₹22 round-trip).\n" +
-    "Review each open holding (>= 3 trading days held) together with current market_regime/breadth trends, candle momentum, and news_headlines.\n" +
-    "Decide whether we should SELL now (e.g., weakening market breadth, trend breakdown, negative news, or fading momentum) or HOLD for target.\n" +
-    'Return STRICT JSON array: [{"symbol":"SYM.NS","decision":"SELL"|"HOLD","confidence":1-10,"trend_assessment":"...","rationale":"..."}]\n\n' +
+    "NSE CNC swing portfolio advisor (3-15d holds, Zerodha fees ~₹22 round-trip). bars=MM-DD|O|H|L|C|Vol|UW%|CIR%.\n" +
+    "Review open holdings (>=3d held) vs regime/breadth, bars, and news. Decide SELL now (weak breadth, breakdown, negative news, fading momentum) or HOLD for target.\n" +
+    'Return STRICT JSON array: [{"symbol":"SYM.NS","decision":"SELL"|"HOLD","confidence":1-10,"trend_assessment":"...","rationale":"..."}]\n' +
     JSON.stringify({
-      market_regime: params.breadth,
+      regime: `${params.breadth.regime} (>20DMA:${params.breadth.pct_above_20dma}%, >50DMA:${params.breadth.pct_above_50dma}%)`,
       holdings: payloadItems,
     });
 

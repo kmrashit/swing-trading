@@ -88,6 +88,20 @@ export function getIstParts(date: Date = new Date()): {
   };
 }
 
+/** Returns true only on NSE weekdays (Mon-Fri) within the given IST [start, end] minute window. */
+export function isWithinIstWindow(
+  startHour: number,
+  startMinute: number,
+  endHour: number,
+  endMinute: number,
+  now: Date = new Date()
+): boolean {
+  const ist = getIstParts(now);
+  if (ist.weekday === 0 || ist.weekday === 6) return false;
+  const total = ist.hours * 60 + ist.minutes;
+  return total >= startHour * 60 + startMinute && total <= endHour * 60 + endMinute;
+}
+
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,

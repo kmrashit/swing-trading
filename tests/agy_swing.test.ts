@@ -8,13 +8,14 @@ import {
   callGemini,
   evaluateCandidatesWithAi,
   loadAiShadowLog,
+  recordAiShadowDecisions,
 } from "../scripts/ai_analyst.ts";
 import { runDeviceBenchmark } from "../scripts/benchmark.ts";
 import {
   calculateZerodhaCncRoundTrip,
   calculateZerodhaCncSellCharges,
 } from "../scripts/charges.ts";
-import { normalizeNseSymbol } from "../scripts/common.ts";
+import { isWithinIstWindow, normalizeNseSymbol } from "../scripts/common.ts";
 import { DuckDBClient } from "../scripts/db.ts";
 import { buildBreakoutWatchAlert, runEodPipeline } from "../scripts/eod_pipeline.ts";
 import { runEodScan } from "../scripts/eod_scan.ts";
@@ -583,7 +584,7 @@ describe("agy-swing Bun suite", () => {
       expect(holdingsOut).toContain("Open Swing Slots: <b>1/2</b>");
       expect(holdingsOut).toContain("SBIN.NS");
       expect(holdingsOut).toContain("+₹50.00");
-      expect(holdingsOut).toContain("Available Cash: <b>₹3200.00</b>");
+      expect(holdingsOut).toContain("Cash: <b>₹3200.00</b>");
       expect(holdingsOut).toContain("ITC.NS");
       expect(holdingsOut).toContain("2026-12-14 20:00:00 IST");
       expect(holdingsOut).not.toContain("+05:30");
@@ -603,7 +604,7 @@ describe("agy-swing Bun suite", () => {
       expect(sizeOut).toContain("Position Rejected");
 
       const scanOut = await handleTelegramCommand("/scan", deps);
-      expect(scanOut).toContain("Swing EOD Scan");
+      expect(scanOut).toContain("Unknown command");
 
       const ipOut = await handleTelegramCommand("/ip", deps);
       expect(ipOut).toContain("Unknown command");
@@ -853,7 +854,7 @@ describe("agy-swing Bun suite", () => {
       expect(fallbackRes.used_ai).toBe(false);
       expect(fallbackRes.evaluations.every((e) => e.decision === "APPROVE")).toBe(true);
 
-      // 3. EOD pipeline with AI filter: APPROVE SBIN.NS, SKIP BANKINDIA.NS -> only SBIN enters sandbox, both in shadow log
+      // 3. EOD pipeline is pure deterministic for Track 1 breakout (no AI filter/SKIP blocking)
       const eodMsgs: string[] = [];
       const eodRes = await runEodPipeline({
         dbPath,
@@ -869,6 +870,7 @@ describe("agy-swing Bun suite", () => {
           eodMsgs.push(text);
           return { sent: true, statusCode: 200 };
         },
+        // Even if Gemini returns SKIP, breakout track must ignore AI gating and open both slots
         geminiFn: async () => ({
           ok: true,
           latency_ms: 120,
@@ -876,28 +878,52 @@ describe("agy-swing Bun suite", () => {
           text: JSON.stringify([
             {
               symbol: "SBIN.NS",
-              decision: "APPROVE",
-              confidence: 8,
-              risk_flags: [],
-              thesis: "Clean breakout close near high with strong PSU bank momentum.",
+              decision: "SKIP",
+              confidence: 2,
+              risk_flags: ["mock_skip"],
+              thesis: "Should be ignored by deterministic breakout track.",
             },
             {
               symbol: "BANKINDIA.NS",
               decision: "SKIP",
               confidence: 3,
               risk_flags: ["sector_overlap_with_SBIN"],
-              thesis: "Avoid stacking two PSU banks simultaneously.",
+              thesis: "Should be ignored by deterministic breakout track.",
             },
           ]),
         }),
       });
 
       const sbxStats = eodRes.sandbox as { opened_today: number };
-      expect(sbxStats.opened_today).toBe(1);
-      expect(eodMsgs[0]).toContain("APPROVE");
-      expect(eodMsgs[0]).toContain("AI Trap/Overlap Skips");
-      expect(eodMsgs[0]).toContain("BANKINDIA.NS");
+      expect(eodRes.ai_filter).toBeNull();
+      expect(sbxStats.opened_today).toBe(2);
+      expect(eodMsgs[0]).not.toContain("AI Trap/Overlap Skips");
+      expect(eodMsgs[0]).not.toContain("AI Filter (");
 
+      // Standalone shadow log helpers still work for historical /ailog reads
+      const sampleDate = candidates[0].as_of_date;
+      recordAiShadowDecisions({
+        date: sampleDate,
+        regime: "RISK_ON",
+        candidates,
+        evaluations: [
+          {
+            symbol: "SBIN.NS",
+            decision: "APPROVE",
+            confidence: 8,
+            risk_flags: [],
+            thesis: "Clean breakout.",
+          },
+          {
+            symbol: "BANKINDIA.NS",
+            decision: "SKIP",
+            confidence: 3,
+            risk_flags: ["sector_overlap_with_SBIN"],
+            thesis: "Overlap.",
+          },
+        ],
+        shadowPath,
+      });
       const shadow = loadAiShadowLog(shadowPath);
       expect(shadow.entries.length).toBe(2);
       expect(shadow.entries.find((e) => e.symbol === "SBIN.NS")?.decision).toBe("APPROVE");
@@ -964,10 +990,12 @@ describe("agy-swing Bun suite", () => {
         skipAi: true,
       });
       const journal = queryJournal({ event: "POSTMORTEM", journalPath });
-      expect(journal.length).toBeGreaterThanOrEqual(1);
-      expect(journal[0].symbol).toBe("SBIN.NS");
+      expect(journal.length).toBeGreaterThanOrEqual(2);
+      const pmSymbols = journal.map((e) => e.symbol);
+      expect(pmSymbols).toContain("SBIN.NS");
+      expect(pmSymbols).toContain("BANKINDIA.NS");
 
-      // 5. Pre-close AI tie-breaker
+      // 5. Pre-close breakout alerts do NOT call AI tie-breaker and are never blocked by AI SKIP
       upsertAlert({
         symbol: "BANKINDIA.NS",
         condition: "ABOVE",
@@ -997,14 +1025,14 @@ describe("agy-swing Bun suite", () => {
           text: JSON.stringify([
             {
               symbol: "BANKINDIA.NS",
-              action_hint: "ENTER",
-              rationale: "Sustaining above 160 breakout level into 15:05 close.",
+              action_hint: "SKIP",
+              rationale: "Should not block deterministic breakout entry.",
             },
           ]),
         }),
       });
-      expect((preRes.ai_tie_breaker as { used_ai: boolean }).used_ai).toBe(true);
-      expect(preMsgs[0]).toContain("ENTER:");
+      expect((preRes.ai_tie_breaker as { used_ai: boolean }).used_ai).toBe(false);
+      expect(preMsgs[0]).not.toContain("SKIP:");
 
       // 6. Telegram /explain, /ask, and /ailog
       const botDeps = {
@@ -1039,4 +1067,25 @@ describe("agy-swing Bun suite", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("isWithinIstWindow blocks weekend/boot runs and allows scheduled IST windows", () => {
+    // Regression: Sunday 02:52 IST server restart (must skip preclose & eod)
+    const sunBoot = new Date("2026-12-20T02:52:00+05:30");
+    expect(isWithinIstWindow(14, 55, 15, 25, sunBoot)).toBe(false);
+    expect(isWithinIstWindow(17, 0, 17, 45, sunBoot)).toBe(false);
+
+    // Regression: Wednesday 09:44 IST PM2 resurrect (must skip preclose & eod)
+    const wedMorning = new Date("2026-12-16T09:44:00+05:30");
+    expect(isWithinIstWindow(14, 55, 15, 25, wedMorning)).toBe(false);
+    expect(isWithinIstWindow(17, 0, 17, 45, wedMorning)).toBe(false);
+
+    // Valid weekday cron windows
+    const wedPreClose = new Date("2026-12-16T15:05:00+05:30");
+    expect(isWithinIstWindow(14, 55, 15, 25, wedPreClose)).toBe(true);
+    expect(isWithinIstWindow(17, 0, 17, 45, wedPreClose)).toBe(false);
+
+    const wedEod = new Date("2026-12-16T17:15:00+05:30");
+    expect(isWithinIstWindow(17, 0, 17, 45, wedEod)).toBe(true);
+    expect(isWithinIstWindow(14, 55, 15, 25, wedEod)).toBe(false);
+  });
 });
