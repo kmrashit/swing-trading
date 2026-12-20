@@ -980,10 +980,13 @@ function formatJournalEntryBlock(e: {
   const rVal = Number(rRaw);
   const qtyStr = qty ? ` ×${qty}` : "";
   const rStr = `${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R`;
+  const showReason =
+    reason !== "TARGET_HIT" && reason !== "STOP_LOSS_EXIT" && reason !== "STOP_LOSS";
   const lines = [
     `\n${badge} <b>${escHtml(e.decision)}</b> · ${escHtml(src)} (${escHtml(dateStr)})`,
     `  • <b>${escHtml(e.symbol)}</b>${qtyStr}  <b>${fmtSignedInr(netPnl)}</b> (${rStr}, ${days}d)`,
-    `    ₹${Number(entryPx).toFixed(0)}→₹${Number(exitPx).toFixed(0)} · <code>${escHtml(reason)}</code>`,
+    `    ₹${Number(entryPx).toFixed(0)}→₹${Number(exitPx).toFixed(0)}` +
+      (showReason ? ` · <code>${escHtml(reason)}</code>` : ""),
   ];
   if (lesson && lesson.trim()) {
     lines.push(`    <i>${escHtml(lesson.trim().slice(0, 140))}</i>`);
