@@ -5,7 +5,7 @@ import { writeJsonAtomic } from "./utils/fs.ts";
 
 export type AlertCondition = "ABOVE" | "BELOW" | "STOP_LOSS" | "TARGET";
 export type AlertStatus = "ACTIVE" | "TRIGGERED" | "INACTIVE";
-export type AlertSource = "MANUAL" | "EOD_SCAN";
+export type AlertSource = "MANUAL" | "EOD_SCAN" | "GEMINI" | "ARENA";
 
 export interface AlertRule {
   id: string;

@@ -19,7 +19,7 @@ import {
 import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
 import { evaluateHoldGuard, fetchOpenTrades } from "./hold_guard.ts";
 import { loadAlerts } from "./manage_alerts.ts";
-import { sendTelegramMessage } from "./notify.ts";
+import { sendTelegramOrQueue, type sendTelegramMessage } from "./notify.ts";
 import { type SandboxClosedTrade, type SandboxOpenPosition } from "./sandbox.ts";
 import {
   getAllArenaOpenSymbols,
@@ -61,7 +61,7 @@ export async function runPreClosePipeline(options?: {
   const sandboxEnabled =
     options?.sandboxEnabled ??
     (process.env.SANDBOX_MODE ?? "true").trim().toLowerCase() !== "false";
-  const notifyFn = options?.notifyFn ?? sendTelegramMessage;
+  const notifyFn = options?.notifyFn ?? sendTelegramOrQueue;
 
   const db = new DuckDBClient(dbPath);
   db.initSchema();

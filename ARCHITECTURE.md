@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand-logo.png" alt="agy-swing logo" width="80" /></p>
+
 # `agy-swing` Architecture & Trading Logic
 
 **One-line summary:** `agy-swing` is a semi-autonomous NSE Cash-Equity (`CNC`) swing trading system running on your phone (`Ubuntu chroot + Bun + DuckDB + PM2`) that scans 151 liquid stocks daily, filters traps with `gemini-3.5-flash-lite`, paper-trades in a compounding ₹5,000 sandbox with exact Zerodha fees, and never touches real money without static-IP verification (`49.200.31.58`) + your explicit confirmation (or Telegram phone alert).

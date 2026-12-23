@@ -14,6 +14,13 @@
     "sync-bhavcopy-2y": "bun run scripts/ingest_eod.ts --sync-bhavcopy-2y",
     "tg": "bun run scripts/telegram_bot.ts",
     "bench": "bun run scripts/benchmark.ts",
+    "db-stats": "duckdb -readonly data/swing_market.duckdb -c \".read scripts/duckdb_stats.sql\"",
+    "db-ui": "bun run scripts/db_explorer.ts",
+    "ram": "bun run scripts/ram_cleaner.ts",
+    "graph": "bun run scripts/codegraph.ts build",
+    "graph:find": "bun run scripts/codegraph.ts find",
+    "graph:deps": "bun run scripts/codegraph.ts deps",
+    "graph:refs": "bun run scripts/codegraph.ts refs",
     "check-ip": "bun run scripts/check_ip.ts",
     "test": "bun test"
   }

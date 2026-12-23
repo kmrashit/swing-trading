@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { appendAlertEvent } from "./alert_events.ts";
 import { verifyStaticIp, type StaticIpCheckResult } from "./check_ip.ts";
 import {
+  DEFAULT_ALERT_EVENTS_PATH,
   DEFAULT_ALERTS_PATH,
   DEFAULT_DB_PATH,
   DEFAULT_SANDBOX_ARENA_PATH,
@@ -19,7 +21,7 @@ import {
 } from "./hold_guard.ts";
 import { fetchYahooChartJson, httpRequest } from "./http.ts";
 import { loadAlerts, saveAlerts, type AlertRule } from "./manage_alerts.ts";
-import { sendTelegramMessage } from "./notify.ts";
+import { sendTelegramOrQueue, type sendTelegramMessage } from "./notify.ts";
 import {
   getAllArenaOpenSymbols,
   runArenaBreakoutIntradayCycle,
@@ -171,6 +173,7 @@ function buildIpMismatchAlertMessage(params: {
 
 export async function runCycle(options?: {
   alertsPath?: string;
+  eventsPath?: string;
   dbPath?: string;
   arenaPath?: string;
   sandboxEnabled?: boolean;
@@ -199,15 +202,18 @@ export async function runCycle(options?: {
   loadEnvFile();
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const dbPath = options?.dbPath ?? DEFAULT_DB_PATH;
+  const usingLiveDb = !options?.dbPath || options.dbPath === DEFAULT_DB_PATH;
+  const eventsPath =
+    options?.eventsPath ??
+    (usingLiveDb ? DEFAULT_ALERT_EVENTS_PATH : `${alertsPath}.events.json`);
   const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const sandboxEnvOn = (process.env.SANDBOX_MODE ?? "true").trim().toLowerCase() !== "false";
-  const usingLiveDb = !options?.dbPath || options.dbPath === DEFAULT_DB_PATH;
   const sandboxActive =
     options?.sandboxEnabled ??
     (options?.arenaPath !== undefined || (!options?.dryRun && sandboxEnvOn && usingLiveDb));
   const alerts = loadAlerts(alertsPath);
   const activeAlerts = alerts.filter((a) => a.status === "ACTIVE");
-  const notifyFn = options?.notifyFn ?? sendTelegramMessage;
+  const notifyFn = options?.notifyFn ?? sendTelegramOrQueue;
 
   const db = new DuckDBClient(dbPath);
   db.initSchema();
@@ -308,6 +314,7 @@ export async function runCycle(options?: {
         }
       }
 
+      let tgStatus: "SENT" | "QUEUED" | "SKIPPED" = "SKIPPED";
       if (!options?.skipNotify) {
         const msg = buildIpMismatchAlertMessage({
           symbol: sym,
@@ -320,7 +327,28 @@ export async function runCycle(options?: {
           maxRiskInr,
           ipCheck,
         });
-        await notifyFn(msg, { parseMode: "Markdown" });
+        const sendRes = await notifyFn(msg, { parseMode: "Markdown" });
+        tgStatus = sendRes?.sent ? "SENT" : (sendRes as { queued?: boolean })?.queued ? "QUEUED" : "SKIPPED";
+      }
+
+      if (!options?.dryRun) {
+        appendAlertEvent(
+          {
+            type: "IP_MISMATCH",
+            symbol: sym,
+            price: ltp,
+            stop_loss: alert.stop_loss || openPos?.stop_loss || null,
+            target: alert.target || openPos?.target || null,
+            suggested_target: null,
+            source: alert.source ?? "WATCHLIST",
+            message: `Static IP mismatch (${ipCheck.current_ip} != ${ipCheck.expected_ip ?? "UNSET"}) — ${
+              isBuy ? "BUY" : "SELL / STOP"
+            } ${sym} @ ₹${ltp.toFixed(2)} routed to Telegram.`,
+            ip_status: "MISMATCH",
+            telegram_status: tgStatus,
+          },
+          eventsPath
+        );
       }
 
       triggered.push({
@@ -345,6 +373,7 @@ export async function runCycle(options?: {
       agyOutput = new TextDecoder().decode(proc.stdout).trim();
     }
 
+    let normalTgStatus: "SENT" | "QUEUED" | "SKIPPED" = "SKIPPED";
     if (!options?.skipNotify) {
       const msgLines = [
         `✅ *Static IP Connected (${ipCheck?.current_ip ?? "OK"}) — CONFIRMATION REQUIRED*`,
@@ -356,7 +385,26 @@ export async function runCycle(options?: {
         msgLines.push(`\n${agyOutput.slice(0, 2600)}`);
       }
       msgLines.push(`\nReply to confirm before placing order via Kite MCP.`);
-      await notifyFn(msgLines.join("\n"), { parseMode: "Markdown" });
+      const sendRes = await notifyFn(msgLines.join("\n"), { parseMode: "Markdown" });
+      normalTgStatus = sendRes?.sent ? "SENT" : (sendRes as { queued?: boolean })?.queued ? "QUEUED" : "SKIPPED";
+    }
+
+    if (!options?.dryRun) {
+      appendAlertEvent(
+        {
+          type: isBuy ? "BUY_ALERT" : "SELL_ALERT",
+          symbol: sym,
+          price: ltp,
+          stop_loss: alert.stop_loss ?? null,
+          target: alert.target ?? null,
+          suggested_target: null,
+          source: alert.source ?? "WATCHLIST",
+          message: `${isBuy ? "BUY" : "SELL / STOP"} trigger hit (${alert.condition} ₹${alert.price.toFixed(2)}) @ ₹${ltp.toFixed(2)}.`,
+          ip_status: ipCheck?.status === "UNCONFIGURED" ? "UNCONFIGURED" : "MATCHED",
+          telegram_status: normalTgStatus,
+        },
+        eventsPath
+      );
     }
 
     triggered.push({
@@ -385,7 +433,24 @@ export async function runCycle(options?: {
           target: pos?.target,
           ipCheck,
         });
-        await notifyFn(msg, { parseMode: "Markdown" });
+        const sendRes = await notifyFn(msg, { parseMode: "Markdown" });
+        if (!options?.dryRun) {
+          appendAlertEvent(
+            {
+              type: "IP_MISMATCH",
+              symbol: d.symbol,
+              price: d.ltp,
+              stop_loss: pos?.stop_loss ?? null,
+              target: pos?.target ?? null,
+              suggested_target: null,
+              source: "TRADE_LOG",
+              message: `Static IP mismatch (${ipCheck.current_ip}) on ${d.action} for ${d.symbol} @ ₹${d.ltp.toFixed(2)}.`,
+              ip_status: "MISMATCH",
+              telegram_status: sendRes?.sent ? "SENT" : (sendRes as { queued?: boolean })?.queued ? "QUEUED" : "SKIPPED",
+            },
+            eventsPath
+          );
+        }
       } else {
         await notifyFn(
           `✅ *Static IP Connected — CONFIRMATION REQUIRED (SELL / STOP)*\n` +
@@ -486,7 +551,7 @@ if (import.meta.main) {
       } catch (err) {
         console.error(JSON.stringify({ error: String(err), ts: getIstParts().iso }));
         if (!values["skip-notify"]) {
-          await sendTelegramMessage(`⚠️ agy-watcher error: ${String(err)}`).catch(() => {});
+          await sendTelegramOrQueue(`⚠️ agy-watcher error: ${String(err)}`).catch(() => {});
         }
         if (values.once) process.exit(1);
       }

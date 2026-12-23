@@ -1,10 +1,12 @@
 import { parseArgs } from "node:util";
-import { loadEnvFile } from "./common.ts";
+import { DEFAULT_JOBS_DB_PATH, loadEnvFile } from "./common.ts";
 import { httpRequest } from "./http.ts";
+import { JobQueue, isNetworkError } from "./job_queue.ts";
 
 export interface NotifyResult {
   sent: boolean;
   skipped?: boolean;
+  queued?: boolean;
   reason?: string;
   statusCode?: number;
 }
@@ -66,6 +68,32 @@ export async function sendTelegramMessage(
   }
 
   return { sent: true, statusCode: resp.status };
+}
+
+/** Sends a Telegram message; on transient DNS/network errors, persists it to the SQLite outbox for retry. */
+export async function sendTelegramOrQueue(
+  text: string,
+  options?: {
+    botToken?: string;
+    chatId?: string;
+    parseMode?: "Markdown" | "HTML";
+    fetchFn?: typeof fetch;
+    jobsDbPath?: string;
+  }
+): Promise<NotifyResult> {
+  try {
+    return await sendTelegramMessage(text, options);
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    const queue = new JobQueue(options?.jobsDbPath ?? DEFAULT_JOBS_DB_PATH);
+    try {
+      queue.enqueueTelegram(text, options?.parseMode, reason);
+    } finally {
+      queue.close();
+    }
+    return { sent: false, queued: true, reason };
+  }
 }
 
 if (import.meta.main) {

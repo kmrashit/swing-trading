@@ -1,2 +1,16 @@
 # Persistent trade decision, market observation, and post-mortem journal
-entries: []
+entries:
+  - timestamp: "2026-12-18T00:53:13+05:30"
+    symbol: "SYM0.NS"
+    event: "POSTMORTEM"
+    decision: "WIN"
+    regime: "RISK_ON"
+    summary: "[SANDBOX] SYM0.NS TARGET_HIT after 5d (320.00 -> 345.00, Net ₹102.00, 1.50R)."
+    tags: ["sandbox","win","target_hit"]
+  - timestamp: "2026-12-22T14:51:41+05:30"
+    symbol: "SWIGGY.NS"
+    event: "POSTMORTEM"
+    decision: "LOSS"
+    regime: "DEFENSIVE"
+    summary: "[SANDBOX] SWIGGY.NS ×3 AI_SELL_TREND after 4d (219.28 -> 208.46, Net ₹-52.77, -0.53R)."
+    tags: ["sandbox","loss","ai_sell_trend"]

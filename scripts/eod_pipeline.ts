@@ -18,7 +18,7 @@ import { DuckDBClient, loadCandlesBySymbol } from "./db.ts";
 import { runEodScan, type ScanCandidate } from "./eod_scan.ts";
 import { ingestWatchlist, loadWatchlist } from "./ingest_eod.ts";
 import { syncEodWatchAlerts } from "./manage_alerts.ts";
-import { sendTelegramMessage } from "./notify.ts";
+import { sendTelegramOrQueue, type sendTelegramMessage } from "./notify.ts";
 import {
   runSandboxArenaEodCycle,
   type ArenaComparisonSummary,
@@ -72,7 +72,7 @@ export async function runEodPipeline(options?: {
   const alertsPath = options?.alertsPath ?? DEFAULT_ALERTS_PATH;
   const arenaPath = options?.arenaPath ?? DEFAULT_SANDBOX_ARENA_PATH;
   const journalPath = options?.journalPath ?? DEFAULT_JOURNAL_PATH;
-  const notifyFn = options?.notifyFn ?? sendTelegramMessage;
+  const notifyFn = options?.notifyFn ?? sendTelegramOrQueue;
   const sandboxEnabled =
     options?.sandboxEnabled ??
     (process.env.SANDBOX_MODE ?? "true").trim().toLowerCase() !== "false";

@@ -11,9 +11,14 @@ __pycache__/
 data/*.duckdb
 data/*.duckdb.wal
 data/*.duckdb.tmp
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
 data/bhavcopy/
 data/sandbox_portfolio.json
 data/sandbox_arena.json
 data/ai_shadow_log.json
+data/alert_events.json
+data/codegraph.json
 logs/
 *.log

@@ -55,3 +55,8 @@ export {
   answerTelegramAnalystQuery,
   generateAndLogTradePostMortem,
 } from "./ai/telegram_qa.ts";
+
+export {
+  adviseWatchlistSymbolWithGemini,
+  type WatchlistGeminiAdvice,
+} from "./ai/watchlist_advisor.ts";
